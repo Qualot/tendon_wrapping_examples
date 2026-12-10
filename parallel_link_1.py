@@ -9,8 +9,8 @@ class SDFWrapWrapper:
         def __init__(self, sdf):
             self._sdf = sdf
         def worldcoords(self):
-            # UnionSDF自体は親を持たないので、基準となる座標（通常は世界座標原点）を返す
-            # 各子SDF（femur/tibia）のworldcoordsは各Linkのassocによって自動更新されます
+            # UnionSDF does not have parent -> coords returns the origin in the world coordinates
+            # Child SDF (femur/tibia)'s worldcoords ... automatically updated by each link's assoc
             return self._sdf.copy_worldcoords()
 
 
@@ -113,11 +113,11 @@ def main():
     robot_fk_model.joint3.joint_angle(-np.pi*0/4)
 
 
-    # 各LinkからSDFの実体を取得（MeshLinkは内部で _sdf を持っています）
+    # Get SDF of each link (MeshLink contains _sdf internally) 
     femur_sdf = femur_link._sdf
     tibia_sdf = tibia_link._sdf
 
-    # UnionSDF を作成
+    # UnionSDF
     joint_union_sdf = UnionSDF(sdf_list=[femur_sdf, tibia_sdf])
     wrap_target = SDFWrapWrapper(joint_union_sdf)
 
@@ -327,11 +327,11 @@ def main():
 
     # pitch-and-yaw test of ligament sdf length
     i_max = 10
-    j_max = 10  # joint3用の分割数
+    j_max = 10  # joint3 partitions
     tibia_num = 2  # selected attachment tibia
     femur_num = 5  # selected attachment femur
 
-    # Header（phiの位置にjoint3の計算値が入るようにします）
+    # Header phi <- calculated joint3 value
     header = ["i", "alpha", "beta", "theta", "phi"] + [f"T#{tibia_num}->F#{femur_num}"] + ["sdf_length"]
     print(",".join(header))
 
@@ -341,12 +341,12 @@ def main():
         beta = beta_acute(alpha)
         theta = -alpha + beta
 
-        # 追加：joint3を -pi/4 から pi/4 まで10段階で回すループ
+        # supplement: joint3: -pi/4 to pi/4, 10 steps
         for j in range(j_max):
-            # -pi/4 から pi/4 までを等間隔に分割
+            # -pi/4 to pi/4 
             if j_max > 1:
                 # phi = -np.pi / 4.0 + (j / (j_max - 1)) * (np.pi / 2.0)
-                phi = -np.pi / 6.0 + (j / (j_max - 1)) * (np.pi / 3.0) # -pi/6からpi/3まで ... NaNを防ぐ
+                phi = -np.pi / 6.0 + (j / (j_max - 1)) * (np.pi / 3.0) # -pi/6 to pi/3 ... preventing NaN
             else:
                 phi = 0.0
 
@@ -355,7 +355,7 @@ def main():
             robot_ik_model.joint1.joint_angle(-beta_acute(alpha))
             robot_ik_model.joint2.joint_angle(alpha - np.pi)
             
-            # 固定値(0.0)だったものをループ変数 phi に変更
+            # from fixed 0.0 to loop variable phi
             robot_fk_model.joint3.joint_angle(phi)
             
 
@@ -370,7 +370,7 @@ def main():
 
             tibia_pos = attachment_tibia_list[tibia_num].worldpos()
 
-            # rowの作成（headerの順番 "i", "alpha", "beta", "theta", "phi" に合わせる）
+            # row (matches to header order "i", "alpha", "beta", "theta", "phi") 
             row = [i, alpha, beta, theta, phi]
 
             femur = attachment_femur_list[femur_num]
