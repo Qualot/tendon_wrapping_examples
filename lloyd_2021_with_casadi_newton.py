@@ -197,7 +197,7 @@ def create_tendon_solver(
 
 
 # =============================================================================
-# 4. Origin-Centered skrobot.sdf -> Pure CasADi Symbolic SDF Bridge
+# 4. Origin-Centered skrobot.sdf -> CasADi Symbolic SDF Bridge
 # =============================================================================
 def sdf_union(*sdf_funcs):
     def _union(p):
@@ -223,20 +223,38 @@ def sdf_smooth_union(*sdf_funcs, k=0.05):
     return combined
 
 
+def _wrap_relative_pose(sdf_func, rel_coords):
+    """
+    If rel_coords is identity (at origin), return sdf_func directly without
+    adding any coordinate transformation nodes. Otherwise, transform p into
+    the sub-SDF's local frame relative to the anchor frame.
+    """
+    R_rel = rel_coords.worldrot()
+    t_rel = rel_coords.worldpos()
+    if np.allclose(R_rel, np.eye(3)) and np.allclose(t_rel, np.zeros(3)):
+        return sdf_func
+
+    R_mx = ca.MX(R_rel)
+    t_mx = ca.MX(t_rel)
+    return lambda p: sdf_func(ca.mtimes(R_mx.T, p - t_mx))
+
+
 def skrobot_sdf_to_casadi_sdf(
     sdf_obj,
+    anchor_frame=None,
     box_corner_radius=0.0,
     smooth_union_k=None,
 ):
     """
-    Convert an origin-centered skrobot.sdf object (BoxSDF, CylinderSDF,
-    SphereSDF, GridSDF, or UnionSDF) into a pure CasADi symbolic SDF p -> phi(p)
-    without embedding any pose transformations inside the SDF expression.
+    Convert an skrobot.sdf object (BoxSDF, CylinderSDF, SphereSDF, GridSDF,
+    or UnionSDF) into a differentiable CasADi symbolic SDF p -> phi(p)
+    evaluated in `anchor_frame` (or at the SDF's own origin if None).
     """
     if isinstance(sdf_obj, UnionSDF):
         sub_funcs = [
             skrobot_sdf_to_casadi_sdf(
                 sub,
+                anchor_frame=anchor_frame,
                 box_corner_radius=box_corner_radius,
                 smooth_union_k=smooth_union_k,
             )
@@ -246,19 +264,16 @@ def skrobot_sdf_to_casadi_sdf(
             return sdf_smooth_union(*sub_funcs, k=smooth_union_k)
         return sdf_union(*sub_funcs)
 
-    elif isinstance(sdf_obj, CylinderSDF):
-        # CylinderSDF stores dimensions in private attributes (_radius, _height)
+    # Build pure origin-centered SDF expression first
+    if isinstance(sdf_obj, CylinderSDF):
         r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
         h = float(getattr(sdf_obj, '_height', getattr(sdf_obj, 'height', None)))
 
-        def sdf_cyl(p):
+        def base_sdf(p):
             d_xy = ca.sqrt(p[0]**2 + p[1]**2) - r
             return ca.fmax(d_xy, ca.fabs(p[2]) - h / 2.0)
 
-        return sdf_cyl
-
     elif isinstance(sdf_obj, BoxSDF):
-        # BoxSDF stores full extents [dx, dy, dz] in _width (or width)
         width = getattr(sdf_obj, '_width', getattr(sdf_obj, 'width', None))
         half_ext = np.asarray(width, dtype=float) / 2.0
         r = float(box_corner_radius)
@@ -266,21 +281,17 @@ def skrobot_sdf_to_casadi_sdf(
             half_ext = np.maximum(half_ext - r, 1e-6)
         sx, sy, sz = half_ext
 
-        def sdf_box(p):
+        def base_sdf(p):
             q = ca.fabs(p) - ca.vertcat(sx, sy, sz)
             ext_dist = ca.norm_2(ca.fmax(q, 0.0))
             int_dist = ca.fmin(ca.fmax(q[0], ca.fmax(q[1], q[2])), 0.0)
             return ext_dist + int_dist - r
 
-        return sdf_box
-
     elif isinstance(sdf_obj, SphereSDF):
         r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
 
-        def sdf_sph(p):
+        def base_sdf(p):
             return ca.norm_2(p) - r
-
-        return sdf_sph
 
     elif isinstance(sdf_obj, GridSDF):
         grid_data = np.asarray(sdf_obj.sdf, dtype=float)
@@ -289,10 +300,17 @@ def skrobot_sdf_to_casadi_sdf(
         y_grid = np.linspace(sdf_obj._origin[1], sdf_obj._origin[1] + sdf_obj._resolution * (ny - 1), ny)
         z_grid = np.linspace(sdf_obj._origin[2], sdf_obj._origin[2] + sdf_obj._resolution * (nz - 1), nz)
         lut = ca.interpolant('grid_sdf_lut', 'bspline', [x_grid, y_grid, z_grid], grid_data.ravel(order='F'))
-        return lambda p: lut(p)
+        base_sdf = lambda p: lut(p)
 
     else:
         raise NotImplementedError(f"Unsupported skrobot SDF class: {type(sdf_obj)}")
+
+    # Apply relative transform only if sdf_obj is offset from anchor_frame
+    if anchor_frame is not None and isinstance(sdf_obj, Coordinates):
+        rel_coords = anchor_frame.transformation(sdf_obj.copy_worldcoords())
+        return _wrap_relative_pose(base_sdf, rel_coords)
+
+    return base_sdf
 
 
 # =============================================================================
@@ -331,22 +349,31 @@ def add_coords_path(
 # 6. Main Execution
 # =============================================================================
 def main():
-    SOLVER_TYPE = 'casadi'  # Either 'newton' or 'casadi'
+    SOLVER_TYPE = 'newton'  # Either 'newton' or 'casadi'
 
-    # 1. Define obstacle in world coordinates using skrobot primitives
-    #    and build its origin-centered built-in skrobot.sdf
-    obs_cyl = Cylinder(radius=0.4, height=1.5, face_colors=[100, 180, 255, 160])
-    obs_cyl.translate([0.2, 0.1, 0.05])
-    obs_cyl.rotate(np.deg2rad(50), 'x')
-    obs_cyl.rotate(np.deg2rad(30), 'z')
+    # 1. Define Cylinder and Box obstacles in world coordinates
+    obs_cyl = Cylinder(radius=0.35, height=1.5, face_colors=[100, 180, 255, 160], with_sdf=True)
+    obs_cyl.translate([0.25, 0.1, 0.0])
+    obs_cyl.rotate(np.deg2rad(15), 'x')
 
-    # Built-in skrobot.sdf without pose arguments (defined at the SDF's local origin)
-    cyl_sdf = CylinderSDF(radius=obs_cyl.radius, height=obs_cyl.height)
-    # Example for Box:
-    obs_box = Box(extents=[0.6, 0.6, 1.5], face_colors=[255, 180, 100, 160])
+    obs_box = Box(extents=[0.6, 0.55, 1.5], face_colors=[255, 180, 100, 160], with_sdf=True)
+    obs_box.translate([-0.25, 0.15, 0.0])
+    obs_box.rotate(np.deg2rad(25), 'z')
 
-    # Convert to pure origin-centered CasADi symbolic SDF
-    target_sdf = skrobot_sdf_to_casadi_sdf(cyl_sdf, box_corner_radius=0.02)
+    # Use built-in skrobot .sdf objects and combine them with UnionSDF
+    union_sdf = UnionSDF([obs_cyl.sdf, obs_box.sdf])
+
+    # Choose obs_cyl as the anchor frame:
+    # - obs_cyl's SDF stays purely origin-centered with zero transform overhead
+    # - waypoints are inverse-transformed into obs_cyl's local frame
+    anchor_frame = obs_cyl.copy_worldcoords()
+
+    target_sdf = skrobot_sdf_to_casadi_sdf(
+        union_sdf,
+        anchor_frame=anchor_frame,
+        box_corner_radius=0.02,
+        smooth_union_k=0.06,
+    )
 
     # 2. Define initial waypoints in world coordinates as a list of Coordinates
     waypoint_coords_world = [
@@ -355,10 +382,9 @@ def main():
         Coordinates(pos=[-1.0, 0.0, 0.0]),
     ]
 
-    # Transform waypoints into the obstacle's local frame (where SDF is at origin)
-    obs_frame = obs_cyl.copy_worldcoords()
+    # Inverse-transform waypoints into anchor_frame before solving
     keypoints_local = np.array([
-        obs_frame.inverse_transform_vector(c.worldpos())
+        anchor_frame.inverse_transform_vector(c.worldpos())
         for c in waypoint_coords_world
     ])
 
@@ -374,7 +400,7 @@ def main():
     p_end_val = all_points_local[-3:]
     m = int(len(iter_points_init) / 3)
 
-    # 3. Initialize and run the solver in the obstacle's local frame
+    # 3. Initialize and run the solver in anchor_frame
     solver_factory = create_tendon_solver(
         m=m,
         solver_type=SOLVER_TYPE,
@@ -397,13 +423,14 @@ def main():
     print(f"[{SOLVER_TYPE.upper()}] Finished in {elapsed_ms:.2f} ms (iters: {sol['iter']})")
 
     # 4. Transform optimized path back to world coordinates for visualization
-    tendon_points_init_world = obs_frame.transform_vector(tendon_points_local)
-    tendon_points_opt_world = obs_frame.transform_vector(tendon_points_opt_local)
-    keypoints_world = obs_frame.transform_vector(keypoints_local)
+    tendon_points_init_world = anchor_frame.transform_vector(tendon_points_local)
+    tendon_points_opt_world = anchor_frame.transform_vector(tendon_points_opt_local)
+    keypoints_world = anchor_frame.transform_vector(keypoints_local)
 
     # 5. Visualize in world coordinates with ViserViewer
     viewer = ViserViewer()
     viewer.add(obs_cyl)
+    viewer.add(obs_box)
 
     init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init_world]
     opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt_world]
