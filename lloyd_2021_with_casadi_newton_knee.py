@@ -345,6 +345,12 @@ def add_coords_path(
     return handle
 
 
+# Knee joint angle calculation (closed link)
+def beta_acute(alpha):
+    return 2.0 * np.arctan(((3-2*np.sqrt(2)) * np.sin(alpha)) / (1-np.cos(alpha)))
+
+
+
 # =============================================================================
 # 6. Main Execution
 # =============================================================================
