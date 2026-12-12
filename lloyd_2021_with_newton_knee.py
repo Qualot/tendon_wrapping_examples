@@ -690,22 +690,6 @@ def main():
 
 
 
-
-    # 1. Load mesh obstacle with GridSDF enabled
-    obs_mesh = MeshLink(
-        visual_mesh="./urdf/tibia_sdf.stl",
-        with_sdf=True,
-        # dim=60,        # Grid resolution along longest axis
-        # padding=0.05,  # Padding around mesh AABB
-    )
-    # Apply optional world pose to the mesh obstacle
-    # obs_mesh.translate([0.0, 0.0, 0.0])
-    # obs_mesh.rotate(np.deg2rad(-45.0), 'y')
-
-    obs_cyl = Cylinder(radius=0.025, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
-    obs_cyl.translate([0.025, 0.01, 0.0])
-    obs_cyl.rotate(np.deg2rad(30), 'x')
-
     # Combine transformed SDFs into a pure NumPy analytic evaluator
     # union_sdf = UnionSDF([obs_cyl.sdf, obs_mesh.sdf])
     union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
@@ -716,11 +700,6 @@ def main():
         box_corner_radius=0.002,
         smooth_union_k=0.006,
     )
-
-    # 2. Define initial waypoints around the mesh bounding box
-    bbox_min, bbox_max = obs_mesh.visual_mesh.bounds
-    center = 0.5 * (bbox_min + bbox_max)
-    extent = bbox_max - bbox_min
 
     waypoint_coords = [
         Coordinates(pos=attachment_femur_list[5].worldpos()),
@@ -771,8 +750,6 @@ def main():
         client.camera.position = (0.25, 0.25, 0.20)
         client.camera.look_at = (0.0, 0.0, 0.0)
 
-    viewer.add(obs_mesh)
-    viewer.add(obs_cyl)
     viewer.add(robot_fk_model)
     viewer.add(robot_ik_model)
     viewer.add(femur_link)
@@ -804,7 +781,6 @@ def main():
     )
 
     # Scale marker sizes automatically to the mesh bounding box diagonal
-    diag = float(np.linalg.norm(extent))
     # viewer._server.scene.add_point_cloud(
     #     name="/tendon_nodes",
     #     points=tendon_points_opt.astype(np.float32),
@@ -815,7 +791,7 @@ def main():
         name="/waypoints",
         points=keypoints.astype(np.float32),
         colors=(0, 220, 100),
-        point_size=max(diag * 0.02, 0.004),
+        point_size=0.004,
     )
 
     viewer.show()
