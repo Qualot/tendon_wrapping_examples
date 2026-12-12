@@ -1,9 +1,10 @@
 import time
 import numpy as np
+from scipy.ndimage import spline_filter
 
 from skrobot.coordinates import Coordinates
-from skrobot.model.primitives import Box, Cylinder, Sphere
-from skrobot.sdf import BoxSDF, CylinderSDF, SphereSDF, UnionSDF
+from skrobot.model.primitives import Box, Cylinder, MeshLink
+from skrobot.sdf import BoxSDF, CylinderSDF, GridSDF, SphereSDF, UnionSDF
 from skrobot.viewers import ViserViewer
 
 
@@ -59,8 +60,185 @@ def solve_block_tridiagonal(A_sub, B_diag, C_sup, rhs):
 
 
 # =============================================================================
-# 3. Pure NumPy Analytic SDF Evaluators (Value, Gradient, Hessian)
+# 3. Pure NumPy Analytic & Cubic B-Spline SDF Evaluators (Value, Grad, Hess)
 # =============================================================================
+def _cubic_bspline_weights(t):
+    """
+    Evaluate uniform cubic B-spline basis functions and their 1st and 2nd
+    derivatives at fractional offset t in [0, 1).
+
+    Parameters
+    ----------
+    t : ndarray, shape (m,)
+        Fractional grid offsets in [0, 1).
+
+    Returns
+    -------
+    w0, w1, w2 : ndarray, shape (m, 4)
+        Basis values, 1st derivatives, and 2nd derivatives for offsets [-1, 0, 1, 2].
+    """
+    t2 = t * t
+    t3 = t2 * t
+    one_m_t = 1.0 - t
+    one_m_t2 = one_m_t * one_m_t
+    one_m_t3 = one_m_t2 * one_m_t
+
+    # Basis values B(t + 1), B(t), B(t - 1), B(t - 2)
+    w0 = np.empty((t.shape[0], 4), dtype=float)
+    w0[:, 0] = one_m_t3 / 6.0
+    w0[:, 1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    w0[:, 2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0
+    w0[:, 3] = t3 / 6.0
+
+    # First derivatives dB/dt
+    w1 = np.empty((t.shape[0], 4), dtype=float)
+    w1[:, 0] = -0.5 * one_m_t2
+    w1[:, 1] = 1.5 * t2 - 2.0 * t
+    w1[:, 2] = -1.5 * t2 + t + 0.5
+    w1[:, 3] = 0.5 * t2
+
+    # Second derivatives d^2B/dt^2
+    w2 = np.empty((t.shape[0], 4), dtype=float)
+    w2[:, 0] = one_m_t
+    w2[:, 1] = 3.0 * t - 2.0
+    w2[:, 2] = -3.0 * t + 1.0
+    w2[:, 3] = t
+
+    return w0, w1, w2
+
+
+def build_gridsdf_evaluator(sdf_obj):
+    """
+    Build a C^2-continuous cubic B-spline evaluator (value, gradient, Hessian)
+    for an skrobot.sdf.GridSDF instance in its local frame.
+    """
+    # Extract voxel grid attributes (compatible across skrobot GridSDF versions)
+    origin = None
+    for attr in ('origin', '_origin'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            origin = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
+
+    pitch = None
+    for attr in ('resolution', '_resolution', 'pitch', '_pitch'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            pitch = float(getattr(sdf_obj, attr))
+            break
+
+    grid = None
+    for attr in ('sdf_data', '_sdf_data', 'sdf_grid', '_sdf_grid'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            grid = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
+
+    grid = None
+    for attr in ('_data', 'data', 'sdf_data', '_sdf_data', 'sdf_grid', '_sdf_grid'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            grid = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
+
+    if grid.ndim != 3:
+        raise ValueError(f"Expected 3D sdf_data, got shape {grid.shape}")
+
+    shape = np.array(grid.shape, dtype=int)
+    max_bound = origin + (shape - 1) * pitch
+
+    # Precompute cubic B-spline coefficients once (mode='nearest' clamps boundary)
+    coeffs = spline_filter(grid, order=3, mode='nearest')
+    inv_pitch = 1.0 / pitch
+    inv_pitch2 = inv_pitch * inv_pitch
+    offsets = np.array([-1, 0, 1, 2], dtype=int)
+
+    def eval_grid(P):
+        m = P.shape[0]
+        d = np.zeros(m, dtype=float)
+        g = np.zeros((m, 3), dtype=float)
+        H = np.zeros((m, 3, 3), dtype=float)
+
+        # Check which points lie strictly inside the voxel bounding box
+        in_box = np.all((P >= origin[None, :]) & (P <= max_bound[None, :]), axis=1)
+
+        if np.any(in_box):
+            P_in = P[in_box]
+            u = (P_in - origin[None, :]) * inv_pitch
+
+            # Clamp indices so [base - 1, base + 2] stays within [0, shape - 1]
+            base = np.floor(u).astype(int)
+            base = np.clip(base, 1, shape[None, :] - 3)
+            t = np.clip(u - base, 0.0, 1.0)
+
+            wx0, wx1, wx2 = _cubic_bspline_weights(t[:, 0])
+            wy0, wy1, wy2 = _cubic_bspline_weights(t[:, 1])
+            wz0, wz1, wz2 = _cubic_bspline_weights(t[:, 2])
+
+            # Gather (m_in, 4, 4, 4) local B-spline coefficient patches
+            ix = base[:, 0:1] + offsets[None, :]
+            iy = base[:, 1:2] + offsets[None, :]
+            iz = base[:, 2:3] + offsets[None, :]
+            patch = coeffs[ix[:, :, None, None], iy[:, None, :, None], iz[:, None, None, :]]
+
+            # Value: sum_{i,j,k} c_{ijk} wx0_i wy0_j wz0_k
+            d_in = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy0, wz0)
+
+            # Gradient: (1 / pitch) * d/du
+            gx = np.einsum('nijk,ni,nj,nk->n', patch, wx1, wy0, wz0) * inv_pitch
+            gy = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy1, wz0) * inv_pitch
+            gz = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy0, wz1) * inv_pitch
+
+            # Hessian: (1 / pitch^2) * d^2/du^2
+            hxx = np.einsum('nijk,ni,nj,nk->n', patch, wx2, wy0, wz0) * inv_pitch2
+            hyy = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy2, wz0) * inv_pitch2
+            hzz = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy0, wz2) * inv_pitch2
+            hxy = np.einsum('nijk,ni,nj,nk->n', patch, wx1, wy1, wz0) * inv_pitch2
+            hxz = np.einsum('nijk,ni,nj,nk->n', patch, wx1, wy0, wz1) * inv_pitch2
+            hyz = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy1, wz1) * inv_pitch2
+
+            d[in_box] = d_in
+            g[in_box, 0] = gx
+            g[in_box, 1] = gy
+            g[in_box, 2] = gz
+
+            H_in = np.zeros((P_in.shape[0], 3, 3), dtype=float)
+            H_in[:, 0, 0] = hxx
+            H_in[:, 1, 1] = hyy
+            H_in[:, 2, 2] = hzz
+            H_in[:, 0, 1] = H_in[:, 1, 0] = hxy
+            H_in[:, 0, 2] = H_in[:, 2, 0] = hxz
+            H_in[:, 1, 2] = H_in[:, 2, 1] = hyz
+            H[in_box] = H_in
+
+        # Analytic exterior fallback for points outside the voxel grid AABB
+        out_box = ~in_box
+        if np.any(out_box):
+            P_out = P[out_box]
+            P_clamped = np.clip(P_out, origin[None, :], max_bound[None, :])
+            diff = P_out - P_clamped
+            dist_ext = np.linalg.norm(diff, axis=1)
+
+            # Evaluate boundary SDF values and normals at clamped surface points
+            d_bnd, g_bnd, _ = eval_grid(P_clamped)
+            d[out_box] = d_bnd + dist_ext
+
+            valid = dist_ext > 1e-12
+            if np.any(valid):
+                u_ext = diff[valid] / dist_ext[valid, None]
+                g_out = g_bnd.copy()
+                g_out[valid] = u_ext
+                g[out_box] = g_out
+
+                I3 = np.eye(3)[None, :, :]
+                uuT = u_ext[:, :, None] * u_ext[:, None, :]
+                H_out = np.zeros((P_out.shape[0], 3, 3), dtype=float)
+                H_out[valid] = (I3 - uuT) / dist_ext[valid, None, None]
+                H[out_box] = H_out
+            else:
+                g[out_box] = g_bnd
+
+        return d, g, H
+
+    return eval_grid
+
+
 def sdf_union(*sdf_funcs):
     def _union(P):
         d, g, H = sdf_funcs[0](P)
@@ -93,9 +271,6 @@ def sdf_smooth_union(*sdf_funcs, k=0.05):
             if np.any(in_band):
                 # Cubic polynomial smooth min:
                 # phi = min(d1, d2) - (k - |d1 - d2|)^3 / (6 * k^2)
-                # Using u = d1 - d2:
-                # d(phi)/d(d1) = 0.5 - 0.5 * u / k  (for |u| < k)
-                # d(phi)/d(d2) = 0.5 + 0.5 * u / k
                 u = diff[in_band]
                 h = (k - abs_diff[in_band]) / k
                 d[in_band] -= (h ** 3) * k / 6.0
@@ -164,7 +339,7 @@ def skrobot_sdf_to_numpy_sdf(
     smooth_union_k=None,
 ):
     """
-    Convert an skrobot.sdf object (BoxSDF, CylinderSDF, SphereSDF, or UnionSDF)
+    Convert an skrobot.sdf object (BoxSDF, CylinderSDF, SphereSDF, GridSDF, or UnionSDF)
     into a vectorized NumPy function in the world frame:
         P (m, 3) -> (d (m,), grad (m, 3), hess (m, 3, 3))
     without CasADi.
@@ -300,6 +475,9 @@ def skrobot_sdf_to_numpy_sdf(
 
         local_func = eval_sphere
 
+    elif isinstance(sdf_obj, GridSDF):
+        local_func = build_gridsdf_evaluator(sdf_obj)
+
     else:
         raise NotImplementedError(f"Unsupported skrobot SDF class: {type(sdf_obj)}")
 
@@ -431,28 +609,40 @@ def add_coords_path(
 # 6. Main Execution
 # =============================================================================
 def main():
-    # 1. Define Cylinder and Box obstacles with world poses
-    obs_cyl = Cylinder(radius=0.35, height=1.5, face_colors=[100, 180, 255, 160], with_sdf=True)
-    obs_cyl.translate([0.25, 0.1, 0.0])
-    obs_cyl.rotate(np.deg2rad(15), 'x')
+    # 1. Load mesh obstacle with GridSDF enabled
+    obs_mesh = MeshLink(
+        visual_mesh="./urdf/tibia_sdf.stl",
+        with_sdf=True,
+        # dim=60,        # Grid resolution along longest axis
+        # padding=0.05,  # Padding around mesh AABB
+    )
+    # Apply optional world pose to the mesh obstacle
+    # obs_mesh.translate([0.0, 0.0, 0.0])
+    obs_mesh.rotate(np.deg2rad(-45.0), 'y')
 
-    obs_box = Box(extents=[0.6, 0.55, 1.5], face_colors=[255, 180, 100, 160], with_sdf=True)
-    obs_box.rotate(np.deg2rad(-55), 'x')
+    obs_cyl = Cylinder(radius=0.025, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
+    obs_cyl.translate([0.025, 0.01, 0.0])
+    obs_cyl.rotate(np.deg2rad(30), 'x')
 
     # Combine transformed SDFs into a pure NumPy analytic evaluator
-    union_sdf = UnionSDF([obs_cyl.sdf, obs_box.sdf])
+    union_sdf = UnionSDF([obs_cyl.sdf, obs_mesh.sdf])
 
+    # Convert GridSDF (or UnionSDF including GridSDF) into a C^2 NumPy evaluator
     target_sdf = skrobot_sdf_to_numpy_sdf(
         union_sdf,
-        box_corner_radius=0.02,
-        smooth_union_k=0.06,
+        box_corner_radius=0.002,
+        smooth_union_k=0.006,
     )
 
-    # 2. Define initial waypoints
+    # 2. Define initial waypoints around the mesh bounding box
+    bbox_min, bbox_max = obs_mesh.visual_mesh.bounds
+    center = 0.5 * (bbox_min + bbox_max)
+    extent = bbox_max - bbox_min
+
     waypoint_coords = [
-        Coordinates(pos=[1.0, 0.0, 0.0]),
-        Coordinates(pos=[0.0, 1.0, 0.1]),
-        Coordinates(pos=[-1.0, 0.0, 0.0]),
+        Coordinates(pos=[bbox_max[0] + 0.2 * extent[0], center[1], center[2]]),
+        Coordinates(pos=[center[0], bbox_max[1] + 0.2 * extent[1], center[2] + 0.05 * extent[2]]),
+        Coordinates(pos=[bbox_min[0] - 0.2 * extent[0], center[1], center[2]]),
     ]
 
     keypoints = np.array([c.worldpos() for c in waypoint_coords])
@@ -488,12 +678,17 @@ def main():
     tendon_points_opt = np.concatenate(
         [p_start_val, x_opt, p_end_val]
     ).reshape(-1, 3)
-    print(f"[NUMPY NEWTON] Finished in {elapsed_ms:.2f} ms (iters: {sol['iter']})")
+    print(f"[NUMPY NEWTON] Finished in {elapsed_ms:.2f} ms (iters: {sol['iter']}, f_norm: {sol['f_norm']:.3e})")
 
     # 4. Visualize directly with ViserViewer
     viewer = ViserViewer()
+    @viewer._server.on_client_connect
+    def _(client) -> None:
+        client.camera.position = (0.25, 0.25, 0.20)
+        client.camera.look_at = (0.0, 0.0, 0.0)
+
+    viewer.add(obs_mesh)
     viewer.add(obs_cyl)
-    viewer.add(obs_box)
 
     init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init]
     opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt]
@@ -513,17 +708,19 @@ def main():
         line_width=5.0,
     )
 
+    # Scale marker sizes automatically to the mesh bounding box diagonal
+    diag = float(np.linalg.norm(extent))
     viewer._server.scene.add_point_cloud(
         name="/tendon_nodes",
         points=tendon_points_opt.astype(np.float32),
         colors=(255, 220, 0),
-        point_size=0.025,
+        point_size=max(diag * 0.012, 0.002),
     )
     viewer._server.scene.add_point_cloud(
         name="/waypoints",
         points=keypoints.astype(np.float32),
         colors=(0, 220, 100),
-        point_size=0.04,
+        point_size=max(diag * 0.02, 0.004),
     )
 
     viewer.show()
