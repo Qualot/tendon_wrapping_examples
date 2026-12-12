@@ -410,6 +410,18 @@ def main():
     robot_ik_model.ee_link.assoc(attachment_femur_distant, relative_coords='local')
     attachment_femur_list.append(attachment_femur_distant)
 
+    ## Ligament via points
+    # Femur side
+    ligament_via_femur = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
+    ligament_via_femur.translate((0.0, 0.05, 0.0))
+    robot_ik_model.ee_link.assoc(ligament_via_femur, relative_coords='local')
+
+    # Tibia side
+    ligament_via_tibia = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
+    ligament_via_tibia.translate((0.0, 0.05, 0.0))
+    robot_fk_model.tibia.assoc(ligament_via_tibia, relative_coords='local')
+
+
 
 
     # 1. Define Cylinder and Box obstacles in world coordinates
@@ -509,6 +521,9 @@ def main():
 
     for attachment_femur in attachment_femur_list:
         viewer.add(attachment_femur)
+
+    viewer.add(ligament_via_femur)
+    viewer.add(ligament_via_tibia)
 
 
 
