@@ -295,13 +295,39 @@ def skrobot_sdf_to_casadi_sdf(
             return ca.norm_2(p) - r
 
     elif isinstance(sdf_obj, GridSDF):
-        grid_data = np.asarray(sdf_obj.sdf, dtype=float)
-        nx, ny, nz = grid_data.shape
-        x_grid = np.linspace(sdf_obj._origin[0], sdf_obj._origin[0] + sdf_obj._resolution * (nx - 1), nx)
-        y_grid = np.linspace(sdf_obj._origin[1], sdf_obj._origin[1] + sdf_obj._resolution * (ny - 1), ny)
-        z_grid = np.linspace(sdf_obj._origin[2], sdf_obj._origin[2] + sdf_obj._resolution * (nz - 1), nz)
-        lut = ca.interpolant('grid_sdf_lut', 'bspline', [x_grid, y_grid, z_grid], grid_data.ravel(order='F'))
-        base_sdf = lambda p: lut(p)
+        raw_grid = getattr(sdf_obj, '_sdf', None)
+        if raw_grid is None and hasattr(sdf_obj, 'itp'):
+            raw_grid = sdf_obj.itp.values
+        grid_data = np.asarray(raw_grid, dtype=float)
+
+        if hasattr(sdf_obj, 'itp') and hasattr(sdf_obj.itp, 'grid'):
+            x_grid, y_grid, z_grid = [np.asarray(g, dtype=float) for g in sdf_obj.itp.grid]
+            x_min, y_min, z_min = x_grid[0], y_grid[0], z_grid[0]
+            x_max, y_max, z_max = x_grid[-1], y_grid[-1], z_grid[-1]
+        else:
+            nx, ny, nz = grid_data.shape
+            origin = getattr(sdf_obj, 'origin', getattr(sdf_obj, '_origin'))
+            res = getattr(sdf_obj, 'resolution', getattr(sdf_obj, '_resolution'))
+            x_min, y_min, z_min = origin
+            x_max = x_min + res * (nx - 1)
+            y_max = y_min + res * (ny - 1)
+            z_max = z_min + res * (nz - 1)
+            x_grid = np.linspace(x_min, x_max, nx)
+            y_grid = np.linspace(y_min, y_max, ny)
+            z_grid = np.linspace(z_min, z_max, nz)
+
+
+        lut_name = f'grid_sdf_lut_{id(sdf_obj)}'
+        lut = ca.interpolant(lut_name, 'linear', [x_grid, y_grid, z_grid], grid_data.ravel(order='F'))
+        # lut = ca.interpolant(lut_name, 'bspline', [x_grid, y_grid, z_grid], grid_data.ravel(order='F'))
+
+        p_min = ca.vertcat(x_min, y_min, z_min)
+        p_max = ca.vertcat(x_max, y_max, z_max)
+
+        def base_sdf(p):
+            p_clamped = ca.fmin(ca.fmax(p, p_min), p_max)
+            outside_dist = ca.norm_2(p - p_clamped)
+            return lut(p_clamped) + outside_dist
 
     else:
         raise NotImplementedError(f"Unsupported skrobot SDF class: {type(sdf_obj)}")
@@ -434,7 +460,6 @@ def main():
 
 
 
-
     # 1. Define Cylinder and Box obstacles in world coordinates
     obs_cyl = Cylinder(radius=0.035, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
     obs_cyl.translate([0.025, 0.01, 0.0])
@@ -445,7 +470,7 @@ def main():
     obs_box.rotate(np.deg2rad(25), 'z')
 
     # Use built-in skrobot .sdf objects and combine them with UnionSDF
-    union_sdf = UnionSDF([obs_cyl.sdf, obs_box.sdf])
+    union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
 
     # Choose obs_cyl as the anchor frame:
     # - obs_cyl's SDF stays purely origin-centered with zero transform overhead
@@ -477,6 +502,8 @@ def main():
     tendon_points_local = divide_segment_with_waypoints(
         keypoints_local, split_with_remainder_at_end(segments, keysegments)
     )
+
+
 
     all_points_local = tendon_points_local.copy().reshape(tendon_points_local.size)
     iter_points_init = all_points_local[3:-3]
@@ -510,6 +537,7 @@ def main():
     tendon_points_init_world = anchor_frame.transform_vector(tendon_points_local)
     tendon_points_opt_world = anchor_frame.transform_vector(tendon_points_opt_local)
     keypoints_world = anchor_frame.transform_vector(keypoints_local)
+
 
     # 5. Visualize in world coordinates with ViserViewer
     viewer = ViserViewer()
