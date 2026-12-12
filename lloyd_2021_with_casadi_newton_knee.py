@@ -392,7 +392,25 @@ def main():
     robot_fk_model.tibia.assoc(attachment_tibia_backward, relative_coords='local')
 
     attachment_tibia_list = [attachment_tibia_side, attachment_tibia_forward, attachment_tibia_backward]
-        
+
+    ## Femur ligament attachment points
+    attachment_femur_list = []
+    circle_points = 6
+    for i in range(circle_points):
+        radius = 0.015
+        angle_offset = np.pi/2
+        angle = -i * 2 * np.pi / circle_points + angle_offset
+        attachment_femur = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+        attachment_femur.translate((radius * np.cos(angle), 0.035, radius * np.sin(angle)))
+        robot_ik_model.ee_link.assoc(attachment_femur, relative_coords='local')
+        attachment_femur_list.append(attachment_femur)
+
+    attachment_femur_distant = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+    attachment_femur_distant.translate((0.0025, 0.035, 0.04))
+    robot_ik_model.ee_link.assoc(attachment_femur_distant, relative_coords='local')
+    attachment_femur_list.append(attachment_femur_distant)
+
+
 
     # 1. Define Cylinder and Box obstacles in world coordinates
     obs_cyl = Cylinder(radius=0.035, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
@@ -477,8 +495,8 @@ def main():
         client.camera.position = (0.25, 0.25, 0.20)  # camera position (m)
         client.camera.look_at = (0.0, 0.0, 0.0)       # lookat (m)
 
-    viewer.add(obs_cyl)
-    viewer.add(obs_box)
+    # viewer.add(obs_cyl)
+    # viewer.add(obs_box)
 
     viewer.add(robot_fk_model)
     viewer.add(robot_ik_model)
@@ -488,6 +506,9 @@ def main():
 
     for attachment_tibia in attachment_tibia_list:
         viewer.add(attachment_tibia)
+
+    for attachment_femur in attachment_femur_list:
+        viewer.add(attachment_femur)
 
 
 
