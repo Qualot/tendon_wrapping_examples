@@ -2,6 +2,7 @@ import time
 import numpy as np
 import casadi as ca
 
+import skrobot
 from skrobot.coordinates import Coordinates
 from skrobot.model.primitives import Box, Cylinder, Sphere
 from skrobot.sdf import BoxSDF, CylinderSDF, GridSDF, SphereSDF, UnionSDF
@@ -356,6 +357,11 @@ def beta_acute(alpha):
 # =============================================================================
 def main():
     SOLVER_TYPE = 'newton'  # Either 'newton' or 'casadi'
+
+    # Parallel links as cruciate ligaments
+    robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf") # Tibia
+    robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf") # Femur
+
 
     # 1. Define Cylinder and Box obstacles in world coordinates
     obs_cyl = Cylinder(radius=0.35, height=1.5, face_colors=[100, 180, 255, 160], with_sdf=True)
