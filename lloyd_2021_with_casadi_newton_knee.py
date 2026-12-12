@@ -378,6 +378,21 @@ def main():
     tibia_link.translate((0.0, 0.0, 0.016))
     robot_fk_model.tibia.assoc(tibia_link, relative_coords='local')
 
+    ## Tibia ligament attachment points
+    attachment_tibia_side = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+    attachment_tibia_side.translate((0, 0.035, 0.015))
+    robot_fk_model.tibia.assoc(attachment_tibia_side, relative_coords='local')
+
+    attachment_tibia_forward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+    attachment_tibia_forward.translate((0.01, 0.02, -0.01))
+    robot_fk_model.tibia.assoc(attachment_tibia_forward, relative_coords='local')
+
+    attachment_tibia_backward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.5))
+    attachment_tibia_backward.translate((-0.01, 0.02, -0.01))
+    robot_fk_model.tibia.assoc(attachment_tibia_backward, relative_coords='local')
+
+    attachment_tibia_list = [attachment_tibia_side, attachment_tibia_forward, attachment_tibia_backward]
+        
 
     # 1. Define Cylinder and Box obstacles in world coordinates
     obs_cyl = Cylinder(radius=0.035, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
@@ -470,6 +485,10 @@ def main():
 
     viewer.add(femur_link)
     viewer.add(tibia_link)
+
+    for attachment_tibia in attachment_tibia_list:
+        viewer.add(attachment_tibia)
+
 
 
     init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init_world]
