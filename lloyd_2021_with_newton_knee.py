@@ -707,7 +707,8 @@ def main():
     obs_cyl.rotate(np.deg2rad(30), 'x')
 
     # Combine transformed SDFs into a pure NumPy analytic evaluator
-    union_sdf = UnionSDF([obs_cyl.sdf, obs_mesh.sdf])
+    # union_sdf = UnionSDF([obs_cyl.sdf, obs_mesh.sdf])
+    union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
 
     # Convert GridSDF (or UnionSDF including GridSDF) into a C^2 NumPy evaluator
     target_sdf = skrobot_sdf_to_numpy_sdf(
@@ -722,9 +723,10 @@ def main():
     extent = bbox_max - bbox_min
 
     waypoint_coords = [
-        Coordinates(pos=[bbox_max[0] + 0.2 * extent[0], center[1], center[2]]),
-        Coordinates(pos=[center[0], bbox_max[1] + 0.2 * extent[1], center[2] + 0.05 * extent[2]]),
-        Coordinates(pos=[bbox_min[0] - 0.2 * extent[0], center[1], center[2]]),
+        Coordinates(pos=attachment_femur_list[5].worldpos()),
+        Coordinates(pos=ligament_via_femur.worldpos()),
+        Coordinates(pos=ligament_via_tibia.worldpos()),
+        Coordinates(pos=attachment_tibia_list[2].worldpos()),
     ]
 
     keypoints = np.array([c.worldpos() for c in waypoint_coords])
