@@ -2,6 +2,7 @@ import time
 import numpy as np
 from scipy.ndimage import spline_filter
 
+import skrobot
 from skrobot.coordinates import Coordinates
 from skrobot.model.primitives import Box, Cylinder, MeshLink
 from skrobot.sdf import BoxSDF, CylinderSDF, GridSDF, SphereSDF, UnionSDF
@@ -609,6 +610,11 @@ def add_coords_path(
 # 6. Main Execution
 # =============================================================================
 def main():
+    # Parallel links as cruciate ligaments
+    robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf") # Tibia
+    robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf") # Femur
+
+
     # 1. Load mesh obstacle with GridSDF enabled
     obs_mesh = MeshLink(
         visual_mesh="./urdf/tibia_sdf.stl",
@@ -618,7 +624,7 @@ def main():
     )
     # Apply optional world pose to the mesh obstacle
     # obs_mesh.translate([0.0, 0.0, 0.0])
-    obs_mesh.rotate(np.deg2rad(-45.0), 'y')
+    # obs_mesh.rotate(np.deg2rad(-45.0), 'y')
 
     obs_cyl = Cylinder(radius=0.025, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
     obs_cyl.translate([0.025, 0.01, 0.0])
@@ -689,6 +695,8 @@ def main():
 
     viewer.add(obs_mesh)
     viewer.add(obs_cyl)
+    viewer.add(robot_fk_model)
+    viewer.add(robot_ik_model)
 
     init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init]
     opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt]
