@@ -457,6 +457,11 @@ def main():
 
     # 5. Visualize in world coordinates with ViserViewer
     viewer = ViserViewer()
+    @viewer._server.on_client_connect
+    def _(client) -> None:
+        client.camera.position = (0.25, 0.25, 0.20)  # camera position (m)
+        client.camera.look_at = (0.0, 0.0, 0.0)       # lookat (m)
+
     viewer.add(obs_cyl)
     viewer.add(obs_box)
 
