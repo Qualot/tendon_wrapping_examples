@@ -1,9 +1,9 @@
 import time
 import numpy as np
+from scipy.ndimage import spline_filter
 
-import skrobot
 from skrobot.coordinates import Coordinates
-from skrobot.model.primitives import Box, Cylinder, Sphere
+from skrobot.model.primitives import Box, Cylinder, MeshLink
 from skrobot.sdf import BoxSDF, CylinderSDF, GridSDF, SphereSDF, UnionSDF
 from skrobot.viewers import ViserViewer
 
@@ -60,7 +60,436 @@ def solve_block_tridiagonal(A_sub, B_diag, C_sup, rhs):
 
 
 # =============================================================================
-# 3. Tendon Wrapping Solver Factory (Pure NumPy Newton Solver)
+# 3. Pure NumPy Analytic & Cubic B-Spline SDF Evaluators (Value, Grad, Hess)
+# =============================================================================
+def _cubic_bspline_weights(t):
+    """
+    Evaluate uniform cubic B-spline basis functions and their 1st and 2nd
+    derivatives at fractional offset t in [0, 1).
+
+    Parameters
+    ----------
+    t : ndarray, shape (m,)
+        Fractional grid offsets in [0, 1).
+
+    Returns
+    -------
+    w0, w1, w2 : ndarray, shape (m, 4)
+        Basis values, 1st derivatives, and 2nd derivatives for offsets [-1, 0, 1, 2].
+    """
+    t2 = t * t
+    t3 = t2 * t
+    one_m_t = 1.0 - t
+    one_m_t2 = one_m_t * one_m_t
+    one_m_t3 = one_m_t2 * one_m_t
+
+    # Basis values B(t + 1), B(t), B(t - 1), B(t - 2)
+    w0 = np.empty((t.shape[0], 4), dtype=float)
+    w0[:, 0] = one_m_t3 / 6.0
+    w0[:, 1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    w0[:, 2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0
+    w0[:, 3] = t3 / 6.0
+
+    # First derivatives dB/dt
+    w1 = np.empty((t.shape[0], 4), dtype=float)
+    w1[:, 0] = -0.5 * one_m_t2
+    w1[:, 1] = 1.5 * t2 - 2.0 * t
+    w1[:, 2] = -1.5 * t2 + t + 0.5
+    w1[:, 3] = 0.5 * t2
+
+    # Second derivatives d^2B/dt^2
+    w2 = np.empty((t.shape[0], 4), dtype=float)
+    w2[:, 0] = one_m_t
+    w2[:, 1] = 3.0 * t - 2.0
+    w2[:, 2] = -3.0 * t + 1.0
+    w2[:, 3] = t
+
+    return w0, w1, w2
+
+
+def build_gridsdf_evaluator(sdf_obj):
+    """
+    Build a C^2-continuous cubic B-spline evaluator (value, gradient, Hessian)
+    for an skrobot.sdf.GridSDF instance in its local frame.
+    """
+    # Extract voxel grid attributes (compatible across skrobot GridSDF versions)
+    origin = None
+    for attr in ('origin', '_origin'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            origin = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
+
+    pitch = None
+    for attr in ('resolution', '_resolution', 'pitch', '_pitch'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            pitch = float(getattr(sdf_obj, attr))
+            break
+
+    grid = None
+    for attr in ('sdf_data', '_sdf_data', 'sdf_grid', '_sdf_grid'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            grid = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
+
+    grid = None
+    for attr in ('_data', 'data', 'sdf_data', '_sdf_data', 'sdf_grid', '_sdf_grid'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            grid = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
+
+    if grid.ndim != 3:
+        raise ValueError(f"Expected 3D sdf_data, got shape {grid.shape}")
+
+    shape = np.array(grid.shape, dtype=int)
+    max_bound = origin + (shape - 1) * pitch
+
+    # Precompute cubic B-spline coefficients once (mode='nearest' clamps boundary)
+    coeffs = spline_filter(grid, order=3, mode='nearest')
+    inv_pitch = 1.0 / pitch
+    inv_pitch2 = inv_pitch * inv_pitch
+    offsets = np.array([-1, 0, 1, 2], dtype=int)
+
+    def eval_grid(P):
+        m = P.shape[0]
+        d = np.zeros(m, dtype=float)
+        g = np.zeros((m, 3), dtype=float)
+        H = np.zeros((m, 3, 3), dtype=float)
+
+        # Check which points lie strictly inside the voxel bounding box
+        in_box = np.all((P >= origin[None, :]) & (P <= max_bound[None, :]), axis=1)
+
+        if np.any(in_box):
+            P_in = P[in_box]
+            u = (P_in - origin[None, :]) * inv_pitch
+
+            # Clamp indices so [base - 1, base + 2] stays within [0, shape - 1]
+            base = np.floor(u).astype(int)
+            base = np.clip(base, 1, shape[None, :] - 3)
+            t = np.clip(u - base, 0.0, 1.0)
+
+            wx0, wx1, wx2 = _cubic_bspline_weights(t[:, 0])
+            wy0, wy1, wy2 = _cubic_bspline_weights(t[:, 1])
+            wz0, wz1, wz2 = _cubic_bspline_weights(t[:, 2])
+
+            # Gather (m_in, 4, 4, 4) local B-spline coefficient patches
+            ix = base[:, 0:1] + offsets[None, :]
+            iy = base[:, 1:2] + offsets[None, :]
+            iz = base[:, 2:3] + offsets[None, :]
+            patch = coeffs[ix[:, :, None, None], iy[:, None, :, None], iz[:, None, None, :]]
+
+            # Value: sum_{i,j,k} c_{ijk} wx0_i wy0_j wz0_k
+            d_in = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy0, wz0)
+
+            # Gradient: (1 / pitch) * d/du
+            gx = np.einsum('nijk,ni,nj,nk->n', patch, wx1, wy0, wz0) * inv_pitch
+            gy = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy1, wz0) * inv_pitch
+            gz = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy0, wz1) * inv_pitch
+
+            # Hessian: (1 / pitch^2) * d^2/du^2
+            hxx = np.einsum('nijk,ni,nj,nk->n', patch, wx2, wy0, wz0) * inv_pitch2
+            hyy = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy2, wz0) * inv_pitch2
+            hzz = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy0, wz2) * inv_pitch2
+            hxy = np.einsum('nijk,ni,nj,nk->n', patch, wx1, wy1, wz0) * inv_pitch2
+            hxz = np.einsum('nijk,ni,nj,nk->n', patch, wx1, wy0, wz1) * inv_pitch2
+            hyz = np.einsum('nijk,ni,nj,nk->n', patch, wx0, wy1, wz1) * inv_pitch2
+
+            d[in_box] = d_in
+            g[in_box, 0] = gx
+            g[in_box, 1] = gy
+            g[in_box, 2] = gz
+
+            H_in = np.zeros((P_in.shape[0], 3, 3), dtype=float)
+            H_in[:, 0, 0] = hxx
+            H_in[:, 1, 1] = hyy
+            H_in[:, 2, 2] = hzz
+            H_in[:, 0, 1] = H_in[:, 1, 0] = hxy
+            H_in[:, 0, 2] = H_in[:, 2, 0] = hxz
+            H_in[:, 1, 2] = H_in[:, 2, 1] = hyz
+            H[in_box] = H_in
+
+        # Analytic exterior fallback for points outside the voxel grid AABB
+        out_box = ~in_box
+        if np.any(out_box):
+            P_out = P[out_box]
+            P_clamped = np.clip(P_out, origin[None, :], max_bound[None, :])
+            diff = P_out - P_clamped
+            dist_ext = np.linalg.norm(diff, axis=1)
+
+            # Evaluate boundary SDF values and normals at clamped surface points
+            d_bnd, g_bnd, _ = eval_grid(P_clamped)
+            d[out_box] = d_bnd + dist_ext
+
+            valid = dist_ext > 1e-12
+            if np.any(valid):
+                u_ext = diff[valid] / dist_ext[valid, None]
+                g_out = g_bnd.copy()
+                g_out[valid] = u_ext
+                g[out_box] = g_out
+
+                I3 = np.eye(3)[None, :, :]
+                uuT = u_ext[:, :, None] * u_ext[:, None, :]
+                H_out = np.zeros((P_out.shape[0], 3, 3), dtype=float)
+                H_out[valid] = (I3 - uuT) / dist_ext[valid, None, None]
+                H[out_box] = H_out
+            else:
+                g[out_box] = g_bnd
+
+        return d, g, H
+
+    return eval_grid
+
+
+def sdf_union(*sdf_funcs):
+    def _union(P):
+        d, g, H = sdf_funcs[0](P)
+        for f in sdf_funcs[1:]:
+            d2, g2, H2 = f(P)
+            mask = d2 < d
+            d = np.where(mask, d2, d)
+            g = np.where(mask[:, None], g2, g)
+            H = np.where(mask[:, None, None], H2, H)
+        return d, g, H
+    return _union
+
+
+def sdf_smooth_union(*sdf_funcs, k=0.05):
+    def _smooth_union_pair(f1, f2):
+        def _pair(P):
+            d1, g1, H1 = f1(P)
+            d2, g2, H2 = f2(P)
+
+            diff = d1 - d2
+            abs_diff = np.abs(diff)
+            in_band = abs_diff < k
+
+            # Base hard minimum
+            use_d2 = d2 < d1
+            d = np.where(use_d2, d2, d1)
+            g = np.where(use_d2[:, None], g2, g1)
+            H = np.where(use_d2[:, None, None], H2, H1)
+
+            if np.any(in_band):
+                # Cubic polynomial smooth min:
+                # phi = min(d1, d2) - (k - |d1 - d2|)^3 / (6 * k^2)
+                u = diff[in_band]
+                h = (k - abs_diff[in_band]) / k
+                d[in_band] -= (h ** 3) * k / 6.0
+
+                w1 = 0.5 * (1.0 - u / k)
+                w2 = 1.0 - w1
+                g1_b = g1[in_band]
+                g2_b = g2[in_band]
+                dg = g1_b - g2_b
+
+                g[in_band] = w1[:, None] * g1_b + w2[:, None] * g2_b
+                H[in_band] = (
+                    w1[:, None, None] * H1[in_band]
+                    + w2[:, None, None] * H2[in_band]
+                    - (0.5 / k) * (dg[:, :, None] * dg[:, None, :])
+                )
+
+            return d, g, H
+        return _pair
+
+    combined = sdf_funcs[0]
+    for f in sdf_funcs[1:]:
+        combined = _smooth_union_pair(combined, f)
+    return combined
+
+
+def wrap_sdf_with_coords(eval_local_func, coords):
+    """
+    Wrap a local-frame SDF evaluator with a rigid transformation (worldpos, worldrot)
+    to evaluate distance, gradient, and Hessian in the world frame.
+    """
+    if callable(coords):
+        coords = coords()
+    if coords is None:
+        return eval_local_func
+
+    t = np.asarray(coords.worldpos(), dtype=float)  # (3,)
+    R = np.asarray(coords.worldrot(), dtype=float)  # (3, 3)
+
+    # Skip transformation if pose is at origin with identity rotation
+    if np.allclose(t, 0.0) and np.allclose(R, np.eye(3)):
+        return eval_local_func
+
+    def eval_world(P_world):
+        # 1. Transform points from world frame to local frame:
+        #    P_local = (P_world - t) @ R
+        P_local = (P_world - t[None, :]) @ R
+
+        # 2. Evaluate SDF in the local frame
+        d, g_local, H_local = eval_local_func(P_local)
+
+        # 3. Rotate gradient and Hessian back to the world frame:
+        #    g_world = g_local @ R.T
+        #    H_world = R @ H_local @ R.T
+        g_world = g_local @ R.T
+        H_world = np.einsum('ia,nab,jb->nij', R, H_local, R)
+
+        return d, g_world, H_world
+
+    return eval_world
+
+
+def skrobot_sdf_to_numpy_sdf(
+    sdf_obj,
+    box_corner_radius=0.0,
+    smooth_union_k=None,
+):
+    """
+    Convert an skrobot.sdf object (BoxSDF, CylinderSDF, SphereSDF, GridSDF, or UnionSDF)
+    into a vectorized NumPy function in the world frame:
+        P (m, 3) -> (d (m,), grad (m, 3), hess (m, 3, 3))
+    without CasADi.
+    """
+    if isinstance(sdf_obj, UnionSDF):
+        sub_funcs = [
+            skrobot_sdf_to_numpy_sdf(
+                sub,
+                box_corner_radius=box_corner_radius,
+                smooth_union_k=smooth_union_k,
+            )
+            for sub in sdf_obj.sdf_list
+        ]
+        if smooth_union_k is not None and smooth_union_k > 0.0:
+            return sdf_smooth_union(*sub_funcs, k=smooth_union_k)
+        return sdf_union(*sub_funcs)
+
+    if isinstance(sdf_obj, CylinderSDF):
+        r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
+        half_h = float(getattr(sdf_obj, '_height', getattr(sdf_obj, 'height', None))) / 2.0
+
+        def eval_cylinder(P):
+            m = P.shape[0]
+            x, y, z = P[:, 0], P[:, 1], P[:, 2]
+            rho = np.hypot(x, y)
+            d_xy = rho - r
+            d_z = np.abs(z) - half_h
+
+            use_xy = d_xy >= d_z
+            d = np.where(use_xy, d_xy, d_z)
+            g = np.zeros((m, 3))
+            H = np.zeros((m, 3, 3))
+
+            # Radial branch (d_xy >= d_z)
+            valid_rho = use_xy & (rho > 1e-12)
+            if np.any(valid_rho):
+                xv = x[valid_rho]
+                yv = y[valid_rho]
+                rv = rho[valid_rho]
+                inv_r = 1.0 / rv
+                inv_r3 = inv_r ** 3
+
+                g[valid_rho, 0] = xv * inv_r
+                g[valid_rho, 1] = yv * inv_r
+
+                H[valid_rho, 0, 0] = (yv * yv) * inv_r3
+                H[valid_rho, 0, 1] = -(xv * yv) * inv_r3
+                H[valid_rho, 1, 0] = H[valid_rho, 0, 1]
+                H[valid_rho, 1, 1] = (xv * xv) * inv_r3
+
+            # Cap branch (d_z > d_xy)
+            cap_mask = ~use_xy
+            if np.any(cap_mask):
+                g[cap_mask, 2] = np.where(z[cap_mask] >= 0.0, 1.0, -1.0)
+
+            return d, g, H
+
+        local_func = eval_cylinder
+
+    elif isinstance(sdf_obj, BoxSDF):
+        width = getattr(sdf_obj, '_width', getattr(sdf_obj, 'width', None))
+        half_ext = np.asarray(width, dtype=float) / 2.0
+        r = float(box_corner_radius)
+        if r > 0.0:
+            half_ext = np.maximum(half_ext - r, 1e-6)
+
+        def eval_box(P):
+            m = P.shape[0]
+            sgn = np.where(P >= 0.0, 1.0, -1.0)
+            q = np.abs(P) - half_ext[None, :]
+            q_pos = np.maximum(q, 0.0)
+            ext_dist = np.linalg.norm(q_pos, axis=1)
+
+            is_ext = ext_dist > 1e-12
+            d = np.zeros(m)
+            g = np.zeros((m, 3))
+            H = np.zeros((m, 3, 3))
+
+            # Exterior region: ||max(q, 0)|| - r
+            if np.any(is_ext):
+                ed = ext_dist[is_ext]
+                qp = q_pos[is_ext]
+                sg = sgn[is_ext]
+                active_axes = (q[is_ext] > 0.0).astype(float)
+
+                d[is_ext] = ed - r
+                u = qp / ed[:, None]
+                g[is_ext] = sg * u
+
+                # Hessian: (diag(active) - u * u^T) / ext_dist
+                uuT = u[:, :, None] * u[:, None, :]
+                H_ext = -uuT
+                idx = np.arange(3)
+                H_ext[:, idx, idx] += active_axes
+                H[is_ext] = H_ext / ed[:, None, None]
+
+            # Interior region: max(qx, qy, qz) - r
+            is_int = ~is_ext
+            if np.any(is_int):
+                q_in = q[is_int]
+                max_axis = np.argmax(q_in, axis=1)
+                row_idx = np.arange(q_in.shape[0])
+                d[is_int] = q_in[row_idx, max_axis] - r
+
+                g_in = np.zeros_like(q_in)
+                g_in[row_idx, max_axis] = sgn[is_int][row_idx, max_axis]
+                g[is_int] = g_in
+
+            return d, g, H
+
+        local_func = eval_box
+
+    elif isinstance(sdf_obj, SphereSDF):
+        r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
+
+        def eval_sphere(P):
+            m = P.shape[0]
+            norm = np.linalg.norm(P, axis=1)
+            d = norm - r
+            g = np.zeros((m, 3))
+            H = np.zeros((m, 3, 3))
+
+            valid = norm > 1e-12
+            if np.any(valid):
+                nv = norm[valid]
+                u = P[valid] / nv[:, None]
+                g[valid] = u
+                I3 = np.eye(3)[None, :, :]
+                uuT = u[:, :, None] * u[:, None, :]
+                H[valid] = (I3 - uuT) / nv[:, None, None]
+
+            return d, g, H
+
+        local_func = eval_sphere
+
+    elif isinstance(sdf_obj, GridSDF):
+        local_func = build_gridsdf_evaluator(sdf_obj)
+
+    else:
+        raise NotImplementedError(f"Unsupported skrobot SDF class: {type(sdf_obj)}")
+
+    # Apply world-frame transformation if the SDF object has associated coordinates
+    coords = getattr(sdf_obj, 'coords', None)
+    if coords is not None:
+        return wrap_sdf_with_coords(local_func, coords)
+    return local_func
+
+
+# =============================================================================
+# 4. Pure NumPy Tendon Wrapping Solver
 # =============================================================================
 def create_tendon_solver(
     m,
@@ -73,18 +502,11 @@ def create_tendon_solver(
     if damping is None:
         damping = 10.0 * k_line / (m ** 2)
 
-    def build_solver_with_sdf_evaluator(eval_sdf_batch):
-        """
-        eval_sdf_batch(X): X is (m, 3) ndarray
-        returns:
-            d: (m,) signed distances
-            n: (m, 3) gradients
-            H: (m, 3, 3) Hessians
-        """
+    def build_solver_with_sdf_func(sdf_eval_func):
         I3 = np.eye(3)
 
         def compute_forces_and_jacobian(X, p_start, p_end):
-            d, n, H = eval_sdf_batch(X)
+            d, n, H = sdf_eval_func(X)
 
             X_ext = np.vstack([p_start, X, p_end])
             f_total = k_line * (X_ext[2:] - 2.0 * X_ext[1:-1] + X_ext[:-2])
@@ -148,163 +570,7 @@ def create_tendon_solver(
 
         return solve_newton
 
-    return build_solver_with_sdf_evaluator
-
-
-# =============================================================================
-# 4. Origin-Centered skrobot.sdf -> Pure NumPy Differentiable SDF Bridge
-# =============================================================================
-def _build_single_sdf_value_fn(sdf_obj, box_corner_radius=0.0):
-    """Returns a vectorized value-only function pts (N, 3) -> d (N,) in sdf_obj's local frame."""
-    if isinstance(sdf_obj, SphereSDF):
-        r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
-        return lambda pts: np.linalg.norm(pts, axis=1) - r
-
-    elif isinstance(sdf_obj, CylinderSDF):
-        r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
-        h = float(getattr(sdf_obj, '_height', getattr(sdf_obj, 'height', None)))
-        def _cyl(pts):
-            d_xy = np.hypot(pts[:, 0], pts[:, 1]) - r
-            d_z = np.abs(pts[:, 2]) - h * 0.5
-            return np.maximum(d_xy, d_z)
-        return _cyl
-
-    elif isinstance(sdf_obj, BoxSDF):
-        width = getattr(sdf_obj, '_width', getattr(sdf_obj, 'width', None))
-        half_ext = np.asarray(width, dtype=float) / 2.0
-        r = float(box_corner_radius)
-        if r > 0.0:
-            half_ext = np.maximum(half_ext - r, 1e-6)
-        def _box(pts):
-            q = np.abs(pts) - half_ext
-            ext_dist = np.linalg.norm(np.maximum(q, 0.0), axis=1)
-            int_dist = np.minimum(np.max(q, axis=1), 0.0)
-            return ext_dist + int_dist - r
-        return _box
-
-    elif isinstance(sdf_obj, GridSDF):
-        # Use skrobot's built-in GridSDF evaluation directly in its local frame
-        return lambda pts: np.asarray(sdf_obj(pts), dtype=float).reshape(-1)
-
-    else:
-        raise NotImplementedError(f"Unsupported skrobot SDF class: {type(sdf_obj)}")
-
-
-def _wrap_relative_pose_np(val_fn, rel_coords):
-    R_rel = rel_coords.worldrot()
-    t_rel = rel_coords.worldpos()
-    if np.allclose(R_rel, np.eye(3)) and np.allclose(t_rel, np.zeros(3)):
-        return val_fn
-    return lambda pts: val_fn((pts - t_rel) @ R_rel)
-
-
-def _build_sdf_value_tree(sdf_obj, anchor_frame=None, box_corner_radius=0.0, smooth_union_k=None):
-    if isinstance(sdf_obj, UnionSDF):
-        sub_fns = [
-            _build_sdf_value_tree(
-                sub,
-                anchor_frame=anchor_frame,
-                box_corner_radius=box_corner_radius,
-                smooth_union_k=smooth_union_k,
-            )
-            for sub in sdf_obj.sdf_list
-        ]
-        if smooth_union_k is not None and smooth_union_k > 0.0:
-            k = float(smooth_union_k)
-            def _smooth_union(pts):
-                d = sub_fns[0](pts)
-                for fn in sub_fns[1:]:
-                    d2 = fn(pts)
-                    h = np.maximum(k - np.abs(d - d2), 0.0) / k
-                    d = np.minimum(d, d2) - (h * h * h) * k / 6.0
-                return d
-            return _smooth_union
-        else:
-            def _union(pts):
-                d = sub_fns[0](pts)
-                for fn in sub_fns[1:]:
-                    d = np.minimum(d, fn(pts))
-                return d
-            return _union
-
-    base_fn = _build_single_sdf_value_fn(sdf_obj, box_corner_radius=box_corner_radius)
-    if anchor_frame is not None and isinstance(sdf_obj, Coordinates):
-        rel_coords = anchor_frame.transformation(sdf_obj.copy_worldcoords())
-        return _wrap_relative_pose_np(base_fn, rel_coords)
-    return base_fn
-
-
-def skrobot_sdf_to_numpy_sdf(
-    sdf_obj,
-    anchor_frame=None,
-    box_corner_radius=0.0,
-    smooth_union_k=None,
-    fd_eps=1e-4,
-):
-    """
-    Convert an skrobot.sdf object into a batched NumPy evaluator:
-        X (m, 3) -> (d (m,), grad (m, 3), hess (m, 3, 3))
-    Uses vectorized central finite differences (19 * m points per batch) so
-    GridSDF, UnionSDF, and smooth_union work seamlessly without CasADi.
-    """
-    val_fn = _build_sdf_value_tree(
-        sdf_obj,
-        anchor_frame=anchor_frame,
-        box_corner_radius=box_corner_radius,
-        smooth_union_k=smooth_union_k,
-    )
-
-    eps = float(fd_eps)
-    inv_2eps = 1.0 / (2.0 * eps)
-    inv_eps2 = 1.0 / (eps * eps)
-    inv_4eps2 = 1.0 / (4.0 * eps * eps)
-
-    eye = np.eye(3)
-
-    def eval_sdf_batch(X):
-        m = X.shape[0]
-        # Build all stencil points in one batch:
-        # 0: center (m)
-        # 1..3: +e_i (3m)
-        # 4..6: -e_i (3m)
-        # 7..18: off-diagonal +/-e_i +/-e_j for (0,1), (0,2), (1,2) (12m)
-        batches = [X]
-        for i in range(3):
-            batches.append(X + eps * eye[i])
-        for i in range(3):
-            batches.append(X - eps * eye[i])
-
-        pairs = [(0, 1), (0, 2), (1, 2)]
-        for i, j in pairs:
-            ei, ej = eps * eye[i], eps * eye[j]
-            batches.append(X + ei + ej)
-            batches.append(X + ei - ej)
-            batches.append(X - ei + ej)
-            batches.append(X - ei - ej)
-
-        all_pts = np.vstack(batches)
-        all_vals = val_fn(all_pts).reshape(19, m)
-
-        d = all_vals[0]
-        f_plus = all_vals[1:4]    # (3, m)
-        f_minus = all_vals[4:7]   # (3, m)
-
-        grad = ((f_plus - f_minus) * inv_2eps).T  # (m, 3)
-
-        H = np.zeros((m, 3, 3), dtype=float)
-        for i in range(3):
-            H[:, i, i] = (f_plus[i] - 2.0 * d + f_minus[i]) * inv_eps2
-
-        for idx, (i, j) in enumerate(pairs):
-            base = 7 + 4 * idx
-            f_pp, f_pm, f_mp, f_mm = all_vals[base:base + 4]
-            hij = (f_pp - f_pm - f_mp + f_mm) * inv_4eps2
-            H[:, i, j] = hij
-            H[:, j, i] = hij
-
-        return d, grad, H
-
-    return eval_sdf_batch
+    return build_solver_with_sdf_func
 
 
 # =============================================================================
@@ -339,136 +605,61 @@ def add_coords_path(
     return handle
 
 
-# Knee joint angle calculation (closed link)
-def beta_acute(alpha):
-    return 2.0 * np.arctan(((3 - 2 * np.sqrt(2)) * np.sin(alpha)) / (1 - np.cos(alpha)))
-
-
 # =============================================================================
 # 6. Main Execution
 # =============================================================================
 def main():
-    # Parallel links as cruciate ligaments
-    robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf")  # Tibia
-    robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf")  # Femur
+    # 1. Load mesh obstacle with GridSDF enabled
+    obs_mesh = MeshLink(
+        visual_mesh="./urdf/tibia_sdf.stl",
+        with_sdf=True,
+        # dim=60,        # Grid resolution along longest axis
+        # padding=0.05,  # Padding around mesh AABB
+    )
+    # Apply optional world pose to the mesh obstacle
+    # obs_mesh.translate([0.0, 0.0, 0.0])
+    obs_mesh.rotate(np.deg2rad(-45.0), 'y')
 
-    ik_tip = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.75, 0.75, 0.75, 0.5))
-    ik_tip.translate((0, 0, 0))
-    robot_ik_model.ee_link.assoc(ik_tip, relative_coords='local')
-
-    ## Femur link attach
-    femur_link = skrobot.model.MeshLink('./urdf/femur_sdf.stl', with_sdf=True)
-    femur_link.set_color([0.75, 0.75, 0.75, 0.5])
-    femur_link.translate((0.0, 0.015, 0.0))
-    robot_ik_model.ee_link.assoc(femur_link, relative_coords='local')
-
-    ## Tibia link attach
-    tibia_link = skrobot.model.MeshLink('./urdf/tibia_sdf.stl', with_sdf=True)
-    tibia_link.set_color([0.75, 0.75, 0.75, 0.5])
-    tibia_link.translate((0.0, 0.0, 0.016))
-    robot_fk_model.tibia.assoc(tibia_link, relative_coords='local')
-
-    ## Tibia ligament attachment points
-    attachment_tibia_side = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-    attachment_tibia_side.translate((0, 0.035, 0.015))
-    robot_fk_model.tibia.assoc(attachment_tibia_side, relative_coords='local')
-
-    attachment_tibia_forward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-    attachment_tibia_forward.translate((0.01, 0.02, -0.01))
-    robot_fk_model.tibia.assoc(attachment_tibia_forward, relative_coords='local')
-
-    attachment_tibia_backward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.5))
-    attachment_tibia_backward.translate((-0.01, 0.02, -0.01))
-    robot_fk_model.tibia.assoc(attachment_tibia_backward, relative_coords='local')
-
-    attachment_tibia_list = [attachment_tibia_side, attachment_tibia_forward, attachment_tibia_backward]
-
-    ## Femur ligament attachment points
-    attachment_femur_list = []
-    circle_points = 6
-    for i in range(circle_points):
-        radius = 0.015
-        angle_offset = np.pi / 2
-        angle = -i * 2 * np.pi / circle_points + angle_offset
-        attachment_femur = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-        attachment_femur.translate((radius * np.cos(angle), 0.035, radius * np.sin(angle)))
-        robot_ik_model.ee_link.assoc(attachment_femur, relative_coords='local')
-        attachment_femur_list.append(attachment_femur)
-
-    attachment_femur_distant = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-    attachment_femur_distant.translate((0.0025, 0.035, 0.04))
-    robot_ik_model.ee_link.assoc(attachment_femur_distant, relative_coords='local')
-    attachment_femur_list.append(attachment_femur_distant)
-
-    ## Ligament via points
-    # Femur side
-    ligament_via_femur = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
-    ligament_via_femur.translate((0.0, 0.05, 0.0))
-    robot_ik_model.ee_link.assoc(ligament_via_femur, relative_coords='local')
-
-    # Tibia side
-    ligament_via_tibia = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
-    ligament_via_tibia.translate((0.0, 0.05, 0.0))
-    robot_fk_model.tibia.assoc(ligament_via_tibia, relative_coords='local')
-
-    # Joint update
-    alpha = np.pi * 1.0 / 4.0  # for pitch test
-    beta = beta_acute(alpha)
-
-    robot_fk_model.joint2.joint_angle(alpha - np.pi)
-    robot_ik_model.joint1.joint_angle(-beta)
-    robot_ik_model.joint2.joint_angle(alpha - np.pi)
-    robot_fk_model.joint3.joint_angle(-np.pi * 0 / 4)
-
-    # 1. Define Cylinder and Box obstacles in world coordinates
-    obs_cyl = Cylinder(radius=0.035, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
+    obs_cyl = Cylinder(radius=0.025, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
     obs_cyl.translate([0.025, 0.01, 0.0])
-    obs_cyl.rotate(np.deg2rad(15), 'x')
+    obs_cyl.rotate(np.deg2rad(30), 'x')
 
-    obs_box = Box(extents=[0.06, 0.055, 0.15], face_colors=[255, 180, 100, 160], with_sdf=True)
-    obs_box.translate([-0.025, 0.015, 0.0])
-    obs_box.rotate(np.deg2rad(25), 'z')
+    # Combine transformed SDFs into a pure NumPy analytic evaluator
+    union_sdf = UnionSDF([obs_cyl.sdf, obs_mesh.sdf])
 
-    # Combine femur and tibia SDFs
-    union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
-
-    anchor_frame = tibia_link.copy_worldcoords()
-
+    # Convert GridSDF (or UnionSDF including GridSDF) into a C^2 NumPy evaluator
     target_sdf = skrobot_sdf_to_numpy_sdf(
         union_sdf,
-        anchor_frame=anchor_frame,
         box_corner_radius=0.002,
         smooth_union_k=0.006,
-        fd_eps=1e-4,  # Adjust step size if GridSDF resolution is very fine/coarse
     )
 
-    # 2. Define initial waypoints in world coordinates as a list of Coordinates
-    waypoint_coords_world = [
-        Coordinates(pos=attachment_femur_list[5].worldpos()),
-        Coordinates(pos=ligament_via_femur.worldpos()),
-        Coordinates(pos=ligament_via_tibia.worldpos()),
-        Coordinates(pos=attachment_tibia_list[2].worldpos()),
+    # 2. Define initial waypoints around the mesh bounding box
+    bbox_min, bbox_max = obs_mesh.visual_mesh.bounds
+    center = 0.5 * (bbox_min + bbox_max)
+    extent = bbox_max - bbox_min
+
+    waypoint_coords = [
+        Coordinates(pos=[bbox_max[0] + 0.2 * extent[0], center[1], center[2]]),
+        Coordinates(pos=[center[0], bbox_max[1] + 0.2 * extent[1], center[2] + 0.05 * extent[2]]),
+        Coordinates(pos=[bbox_min[0] - 0.2 * extent[0], center[1], center[2]]),
     ]
 
-    # Inverse-transform waypoints into anchor_frame before solving
-    keypoints_local = np.array([
-        anchor_frame.inverse_transform_vector(c.worldpos())
-        for c in waypoint_coords_world
-    ])
+    keypoints = np.array([c.worldpos() for c in waypoint_coords])
 
     segments = 40
-    keysegments = len(keypoints_local) - 1
-    tendon_points_local = divide_segment_with_waypoints(
-        keypoints_local, split_with_remainder_at_end(segments, keysegments)
+    keysegments = len(keypoints) - 1
+    tendon_points_init = divide_segment_with_waypoints(
+        keypoints, split_with_remainder_at_end(segments, keysegments)
     )
 
-    all_points_local = tendon_points_local.copy().reshape(tendon_points_local.size)
-    iter_points_init = all_points_local[3:-3]
-    p_start_val = all_points_local[:3]
-    p_end_val = all_points_local[-3:]
+    all_points = tendon_points_init.copy().reshape(tendon_points_init.size)
+    iter_points_init = all_points[3:-3]
+    p_start_val = all_points[:3]
+    p_end_val = all_points[-3:]
     m = int(len(iter_points_init) / 3)
 
-    # 3. Initialize and run the solver in anchor_frame
+    # 3. Initialize and run the pure NumPy solver
     solver_factory = create_tendon_solver(
         m=m,
         k_line=1.0,
@@ -483,44 +674,24 @@ def main():
     sol = solver(x0=iter_points_init, p=p_param)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    x_opt_local = sol['x']
-    tendon_points_opt_local = np.concatenate(
-        [p_start_val, x_opt_local, p_end_val]
+    x_opt = sol['x']
+    tendon_points_opt = np.concatenate(
+        [p_start_val, x_opt, p_end_val]
     ).reshape(-1, 3)
-    print(f"[NUMPY-NEWTON] Finished in {elapsed_ms:.2f} ms (iters: {sol['iter']})")
+    print(f"[NUMPY NEWTON] Finished in {elapsed_ms:.2f} ms (iters: {sol['iter']}, f_norm: {sol['f_norm']:.3e})")
 
-    # 4. Transform optimized path back to world coordinates for visualization
-    tendon_points_init_world = anchor_frame.transform_vector(tendon_points_local)
-    tendon_points_opt_world = anchor_frame.transform_vector(tendon_points_opt_local)
-    keypoints_world = anchor_frame.transform_vector(keypoints_local)
-
-    # 5. Visualize in world coordinates with ViserViewer
+    # 4. Visualize directly with ViserViewer
     viewer = ViserViewer()
     @viewer._server.on_client_connect
     def _(client) -> None:
         client.camera.position = (0.25, 0.25, 0.20)
         client.camera.look_at = (0.0, 0.0, 0.0)
 
+    viewer.add(obs_mesh)
     viewer.add(obs_cyl)
-    viewer.add(obs_box)
 
-    viewer.add(robot_fk_model)
-    viewer.add(robot_ik_model)
-
-    viewer.add(femur_link)
-    viewer.add(tibia_link)
-
-    for attachment_tibia in attachment_tibia_list:
-        viewer.add(attachment_tibia)
-
-    for attachment_femur in attachment_femur_list:
-        viewer.add(attachment_femur)
-
-    viewer.add(ligament_via_femur)
-    viewer.add(ligament_via_tibia)
-
-    init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init_world]
-    opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt_world]
+    init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init]
+    opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt]
 
     add_coords_path(
         viewer,
@@ -537,17 +708,19 @@ def main():
         line_width=5.0,
     )
 
-    viewer._server.scene.add_point_cloud(
-        name="/tendon_nodes",
-        points=tendon_points_opt_world.astype(np.float32),
-        colors=(255, 220, 0),
-        point_size=0.0025,
-    )
+    # Scale marker sizes automatically to the mesh bounding box diagonal
+    diag = float(np.linalg.norm(extent))
+    # viewer._server.scene.add_point_cloud(
+    #     name="/tendon_nodes",
+    #     points=tendon_points_opt.astype(np.float32),
+    #     colors=(255, 220, 0),
+    #     point_size=max(diag * 0.012, 0.002),
+    # )
     viewer._server.scene.add_point_cloud(
         name="/waypoints",
-        points=keypoints_world.astype(np.float32),
+        points=keypoints.astype(np.float32),
         colors=(0, 220, 100),
-        point_size=0.004,
+        point_size=max(diag * 0.02, 0.004),
     )
 
     viewer.show()
