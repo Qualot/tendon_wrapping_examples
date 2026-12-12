@@ -438,7 +438,7 @@ def main():
         union_sdf,
         anchor_frame=anchor_frame,
         box_corner_radius=0.002,
-        smooth_union_k=0.06,
+        smooth_union_k=0.006,
         fd_eps=1e-4,  # Adjust step size if GridSDF resolution is very fine/coarse
     )
 
