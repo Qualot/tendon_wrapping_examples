@@ -754,12 +754,6 @@ def main():
     viewer.add(robot_ik_model)
     viewer.add(femur_link)
     viewer.add(tibia_link)
-    for attachment_tibia in attachment_tibia_list:
-        viewer.add(attachment_tibia)
-    for attachment_femur in attachment_femur_list:
-        viewer.add(attachment_femur)
-    viewer.add(ligament_via_femur)
-    viewer.add(ligament_via_tibia)
 
 
     init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init]
