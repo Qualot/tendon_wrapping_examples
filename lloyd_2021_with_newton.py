@@ -710,12 +710,12 @@ def main():
 
     # Scale marker sizes automatically to the mesh bounding box diagonal
     diag = float(np.linalg.norm(extent))
-    viewer._server.scene.add_point_cloud(
-        name="/tendon_nodes",
-        points=tendon_points_opt.astype(np.float32),
-        colors=(255, 220, 0),
-        point_size=max(diag * 0.012, 0.002),
-    )
+    # viewer._server.scene.add_point_cloud(
+    #     name="/tendon_nodes",
+    #     points=tendon_points_opt.astype(np.float32),
+    #     colors=(255, 220, 0),
+    #     point_size=max(diag * 0.012, 0.002),
+    # )
     viewer._server.scene.add_point_cloud(
         name="/waypoints",
         points=keypoints.astype(np.float32),
