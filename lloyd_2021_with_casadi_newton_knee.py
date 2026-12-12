@@ -495,8 +495,8 @@ def main():
         client.camera.position = (0.25, 0.25, 0.20)  # camera position (m)
         client.camera.look_at = (0.0, 0.0, 0.0)       # lookat (m)
 
-    # viewer.add(obs_cyl)
-    # viewer.add(obs_box)
+    viewer.add(obs_cyl)
+    viewer.add(obs_box)
 
     viewer.add(robot_fk_model)
     viewer.add(robot_ik_model)
