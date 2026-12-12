@@ -606,6 +606,10 @@ def add_coords_path(
     return handle
 
 
+def beta_acute(alpha):
+    return 2.0 * np.arctan(((3-2*np.sqrt(2)) * np.sin(alpha)) / (1-np.cos(alpha)))
+
+
 # =============================================================================
 # 6. Main Execution
 # =============================================================================
@@ -673,6 +677,18 @@ def main():
     ligament_via_tibia = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
     ligament_via_tibia.translate((0.0, 0.05, 0.0))
     robot_fk_model.tibia.assoc(ligament_via_tibia, relative_coords='local')
+
+    #joint update
+    alpha = np.pi * 1.0 / 4.0 # for pitch test
+    beta = beta_acute(alpha)
+    theta = -alpha + beta
+
+    robot_fk_model.joint2.joint_angle(alpha - np.pi)
+    robot_ik_model.joint1.joint_angle(-beta_acute(alpha))
+    robot_ik_model.joint2.joint_angle(alpha - np.pi)
+    robot_fk_model.joint3.joint_angle(-np.pi*0/4)
+
+
 
 
     # 1. Load mesh obstacle with GridSDF enabled
