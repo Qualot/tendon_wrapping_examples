@@ -362,14 +362,30 @@ def main():
     robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf") # Tibia
     robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf") # Femur
 
+    ik_tip = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.75, 0.75, 0.75, 0.5))
+    ik_tip.translate((0, 0, 0))
+    robot_ik_model.ee_link.assoc(ik_tip, relative_coords='local')
+
+    ## Femur link attach
+    femur_link = skrobot.model.MeshLink('./urdf/femur_sdf.stl', with_sdf=True)
+    femur_link.set_color([0.75, 0.75, 0.75, 0.5])
+    femur_link.translate((0.0, 0.015, 0.0))
+    robot_ik_model.ee_link.assoc(femur_link, relative_coords='local')
+
+    ## Tibia link attach
+    tibia_link = skrobot.model.MeshLink('./urdf/tibia_sdf.stl', with_sdf=True)
+    tibia_link.set_color([0.75, 0.75, 0.75, 0.5])
+    tibia_link.translate((0.0, 0.0, 0.016))
+    robot_fk_model.tibia.assoc(tibia_link, relative_coords='local')
+
 
     # 1. Define Cylinder and Box obstacles in world coordinates
-    obs_cyl = Cylinder(radius=0.35, height=1.5, face_colors=[100, 180, 255, 160], with_sdf=True)
-    obs_cyl.translate([0.25, 0.1, 0.0])
+    obs_cyl = Cylinder(radius=0.035, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
+    obs_cyl.translate([0.025, 0.01, 0.0])
     obs_cyl.rotate(np.deg2rad(15), 'x')
 
-    obs_box = Box(extents=[0.6, 0.55, 1.5], face_colors=[255, 180, 100, 160], with_sdf=True)
-    obs_box.translate([-0.25, 0.15, 0.0])
+    obs_box = Box(extents=[0.06, 0.055, 0.15], face_colors=[255, 180, 100, 160], with_sdf=True)
+    obs_box.translate([-0.025, 0.015, 0.0])
     obs_box.rotate(np.deg2rad(25), 'z')
 
     # Use built-in skrobot .sdf objects and combine them with UnionSDF
@@ -389,9 +405,9 @@ def main():
 
     # 2. Define initial waypoints in world coordinates as a list of Coordinates
     waypoint_coords_world = [
-        Coordinates(pos=[1.0, 0.0, 0.0]),
-        Coordinates(pos=[0.0, 1.0, 0.1]),
-        Coordinates(pos=[-1.0, 0.0, 0.0]),
+        Coordinates(pos=[0.1, 0.0, 0.0]),
+        Coordinates(pos=[0.0, 0.1, 0.01]),
+        Coordinates(pos=[-0.1, 0.0, 0.0]),
     ]
 
     # Inverse-transform waypoints into anchor_frame before solving
@@ -444,6 +460,13 @@ def main():
     viewer.add(obs_cyl)
     viewer.add(obs_box)
 
+    viewer.add(robot_fk_model)
+    viewer.add(robot_ik_model)
+
+    viewer.add(femur_link)
+    viewer.add(tibia_link)
+
+
     init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init_world]
     opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt_world]
 
@@ -466,13 +489,13 @@ def main():
         name="/tendon_nodes",
         points=tendon_points_opt_world.astype(np.float32),
         colors=(255, 220, 0),
-        point_size=0.025,
+        point_size=0.0025,
     )
     viewer._server.scene.add_point_cloud(
         name="/waypoints",
         points=keypoints_world.astype(np.float32),
         colors=(0, 220, 100),
-        point_size=0.04,
+        point_size=0.004,
     )
 
     viewer.show()
