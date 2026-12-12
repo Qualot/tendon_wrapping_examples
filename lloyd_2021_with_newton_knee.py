@@ -614,6 +614,56 @@ def main():
     robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf") # Tibia
     robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf") # Femur
 
+    ik_tip = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.75, 0.75, 0.75, 0.5))
+    ik_tip.translate((0, 0, 0))
+    robot_ik_model.ee_link.assoc(ik_tip, relative_coords='local')
+
+    ## Femur link attach
+    femur_link = skrobot.model.MeshLink('./urdf/femur_sdf.stl', with_sdf=True)
+    femur_link.set_color([0.75, 0.75, 0.75, 0.5])
+    femur_link.translate((0.0, 0.015, 0.0))
+    robot_ik_model.ee_link.assoc(femur_link, relative_coords='local')
+
+    ## Tibia link attach
+    tibia_link = skrobot.model.MeshLink('./urdf/tibia_sdf.stl', with_sdf=True)
+    tibia_link.set_color([0.75, 0.75, 0.75, 0.5])
+    tibia_link.translate((0.0, 0.0, 0.016))
+    robot_fk_model.tibia.assoc(tibia_link, relative_coords='local')
+
+    ## Tibia ligament attachment points
+    attachment_tibia_side = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+    attachment_tibia_side.translate((0, 0.035, 0.015))
+    robot_fk_model.tibia.assoc(attachment_tibia_side, relative_coords='local')
+
+    attachment_tibia_forward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+    attachment_tibia_forward.translate((0.01, 0.02, -0.01))
+    robot_fk_model.tibia.assoc(attachment_tibia_forward, relative_coords='local')
+
+    attachment_tibia_backward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.5))
+    attachment_tibia_backward.translate((-0.01, 0.02, -0.01))
+    robot_fk_model.tibia.assoc(attachment_tibia_backward, relative_coords='local')
+
+    attachment_tibia_list = [attachment_tibia_side, attachment_tibia_forward, attachment_tibia_backward]
+
+
+    ## Femur ligament attachment points
+    attachment_femur_list = []
+    circle_points = 6
+    for i in range(circle_points):
+        radius = 0.015
+        angle_offset = np.pi/2
+        angle = -i * 2 * np.pi / circle_points + angle_offset
+        attachment_femur = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+        attachment_femur.translate((radius * np.cos(angle), 0.035, radius * np.sin(angle)))
+        robot_ik_model.ee_link.assoc(attachment_femur, relative_coords='local')
+        attachment_femur_list.append(attachment_femur)
+
+    attachment_femur_distant = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
+    attachment_femur_distant.translate((0.0025, 0.035, 0.04))
+    robot_ik_model.ee_link.assoc(attachment_femur_distant, relative_coords='local')
+    attachment_femur_list.append(attachment_femur_distant)
+
+
 
     # 1. Load mesh obstacle with GridSDF enabled
     obs_mesh = MeshLink(
@@ -697,6 +747,13 @@ def main():
     viewer.add(obs_cyl)
     viewer.add(robot_fk_model)
     viewer.add(robot_ik_model)
+    viewer.add(femur_link)
+    viewer.add(tibia_link)
+    for attachment_tibia in attachment_tibia_list:
+        viewer.add(attachment_tibia)
+    for attachment_femur in attachment_femur_list:
+        viewer.add(attachment_femur)
+
 
     init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init]
     opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt]
