@@ -64,13 +64,16 @@ def run_tendon_simulation(
     # 4. Run trajectory sweep with warm-starting
     solve_times_us = []
     iters_list = []
-    tendon_lengths = []
-    csv_rows = []
+    curved_lengths = []
+    straight_lengths = []
 
-    header = ["i", "alpha", "beta", "theta", "phi", "tendon_length"]
-    print(",".join(header))
+    if csv_path is not None:
+        csv_rows = []
+        header = ["i", "alpha", "beta", "theta", "phi", "straight", "curved"]
+        print(",".join(header))
+    else:
+        print(f"[{backend.upper()}] Starting simulation ({len(state_sequence)} steps)...")
 
-    # print(f"[{backend.upper()}] Starting simulation ({len(state_sequence)} steps)...")
 
     for step_idx, state_kwargs in enumerate(state_sequence):
         model.set_state(**state_kwargs)
@@ -90,17 +93,20 @@ def run_tendon_simulation(
         dt_us = (time.perf_counter() - t0) * 1e6
 
         iters_list.append(res["iter"])
-        tendon_lengths.append(res["length"])
+        curved_lengths.append(res["curved"])
+        straight_lengths.append(res["straight"])
         solve_times_us.append(dt_us)
 
-        # CSV output
         alpha = state_kwargs.get("alpha", np.pi / 4.0)
         phi = state_kwargs.get("phi", 0.0)
         beta = float(beta_acute(alpha))
         theta = float(-alpha + beta)
-        row = [step_idx, alpha, beta, theta, phi, res["length"]]
-        csv_rows.append(row)
-        print(",".join(map(str, row)))
+
+        # CSV output
+        if csv_path is not None:  
+            row = [step_idx, alpha, beta, theta, phi, res["straight"], res["curved"]]
+            csv_rows.append(row)
+            print(",".join(map(str, row)))
 
         animator.update(
             tendon_points=res["points"],
@@ -120,17 +126,19 @@ def run_tendon_simulation(
 
     solve_times_arr = np.array(solve_times_us)
     iters_arr = np.array(iters_list)
-    lengths_arr = np.array(tendon_lengths)
+    straight_arr = np.array(straight_lengths)
+    curved_arr = np.array(curved_lengths)
 
     print(
         f"[{backend.upper()}] Complete | "
         f"Mean solve: {solve_times_arr.mean():.1f} us | "
         f"Mean iters: {iters_arr.mean():.1f} | "
-        f"Length range: [{lengths_arr.min():.5f}, {lengths_arr.max():.5f}] m"
+        f"Straight Length range: [{straight_arr.min():.5f}, {straight_arr.max():.5f}] m"
+        f"Curved Length range: [{curved_arr.min():.5f}, {curved_arr.max():.5f}] m"
     )
 
     animator.wait_until_close()
-    return lengths_arr
+    return curved_arr
 
 
 if __name__ == "__main__":
