@@ -114,7 +114,7 @@ def run_tendon_simulation(
 if __name__ == "__main__":
     # --- Example A: Knee Joint Model (100-step sweep with Numba or NumPy) ---
     knee_model = KneeJointModel(urdf_dir="./urdf")
-    alphas = np.linspace(np.pi / 4.0, np.pi / 32.0, 20)
+    alphas = np.linspace(np.pi / 4.0, np.pi / 16.0, 20)
     phis = np.linspace(np.pi / 4.0, -np.pi / 4.0, 20)
     knee_states = [
         {"alpha": float(a), "phi": float(p)}
