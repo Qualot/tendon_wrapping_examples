@@ -1,10 +1,11 @@
 import time
-import numpy as np
 import casadi as ca
+import numpy as np
+from scipy.ndimage import spline_filter
 
 import skrobot
 from skrobot.coordinates import Coordinates
-from skrobot.model.primitives import Box, Cylinder, Sphere
+from skrobot.model.primitives import Box, Cylinder, MeshLink
 from skrobot.sdf import BoxSDF, CylinderSDF, GridSDF, SphereSDF, UnionSDF
 from skrobot.viewers import ViserViewer
 
@@ -36,312 +37,333 @@ def divide_segment_with_waypoints(points, divisions):
 
 
 # =============================================================================
-# 2. O(m) Block Tridiagonal Solver (Block Thomas Algorithm)
+# 2. CasADi Symbolic SDF Builders (Box, Cylinder, Sphere, Grid, Smooth Union)
 # =============================================================================
-def solve_block_tridiagonal(A_sub, B_diag, C_sup, rhs):
-    m = B_diag.shape[0]
-    c_star = np.zeros((m, 3, 3))
-    d_star = np.zeros((m, 3))
+def _casadi_cubic_bspline_weights(t):
+    """
+    Evaluate uniform cubic B-spline basis values (4x1 MX) for fractional offset t in [0, 1).
+    """
+    t2 = t * t
+    t3 = t2 * t
+    one_m_t = 1.0 - t
+    one_m_t2 = one_m_t * one_m_t
+    one_m_t3 = one_m_t2 * one_m_t
 
-    c_star[0] = np.linalg.solve(B_diag[0], C_sup[0])
-    d_star[0] = np.linalg.solve(B_diag[0], rhs[0])
-
-    for i in range(1, m):
-        denom = B_diag[i] - A_sub[i] @ c_star[i - 1]
-        if i < m - 1:
-            c_star[i] = np.linalg.solve(denom, C_sup[i])
-        d_star[i] = np.linalg.solve(denom, rhs[i] - A_sub[i] @ d_star[i - 1])
-
-    x = np.zeros((m, 3))
-    x[-1] = d_star[-1]
-    for i in range(m - 2, -1, -1):
-        x[i] = d_star[i] - c_star[i] @ x[i + 1]
-
-    return x
+    w0 = one_m_t3 / 6.0
+    w1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    w2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0
+    w3 = t3 / 6.0
+    return ca.vertcat(w0, w1, w2, w3)
 
 
-# =============================================================================
-# 3. Tendon Wrapping Solver Factory
-# =============================================================================
-def create_tendon_solver(
-    m,
-    solver_type='newton',
-    k_line=1.0,
-    k_contact=10.0,
-    damping=None,
-    l_tol=1e-8,
-    max_iter=200
-):
-    if solver_type not in ('casadi', 'newton'):
-        raise ValueError("solver_type must be 'casadi' or 'newton'.")
+def build_casadi_gridsdf_func(sdf_obj, name_prefix="grid_sdf"):
+    """
+    Build a fast, C^2-continuous CasADi symbolic function for skrobot.sdf.GridSDF.
+    Uses scipy.ndimage.spline_filter for O(N) precomputation and CasADi MX
+    symbolic indexing + cubic B-spline polynomial contraction for exact AD.
+    """
+    origin = None
+    for attr in ('origin', '_origin'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            origin = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
 
-    if damping is None:
-        damping = 10.0 * k_line / (m ** 2)
+    pitch = None
+    for attr in ('resolution', '_resolution', 'pitch', '_pitch'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            pitch = float(getattr(sdf_obj, attr))
+            break
 
-    def build_solver_with_sdf_expr(sdf_expr_func):
-        if solver_type == 'casadi':
-            X_sym = ca.MX.sym('X', 3 * m)
-            p_start_sym = ca.MX.sym('p_start', 3)
-            p_end_sym = ca.MX.sym('p_end', 3)
+    grid = None
+    for attr in ('_data', 'data', 'sdf_data', '_sdf_data', 'sdf_grid', '_sdf_grid'):
+        if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
+            grid = np.asarray(getattr(sdf_obj, attr), dtype=float)
+            break
 
-            E_line = 0.5 * k_line * ca.sumsqr(X_sym[0:3] - p_start_sym)
-            for j in range(m - 1):
-                p_curr = X_sym[j*3 : (j+1)*3]
-                p_next = X_sym[(j+1)*3 : (j+2)*3]
-                E_line += 0.5 * k_line * ca.sumsqr(p_next - p_curr)
-            E_line += 0.5 * k_line * ca.sumsqr(p_end_sym - X_sym[(m-1)*3 : m*3])
+    if grid is None or grid.ndim != 3:
+        raise ValueError(f"Expected 3D sdf_data, got {None if grid is None else grid.shape}")
 
-            E_contact = 0.0
-            for j in range(m):
-                p_j = X_sym[j*3 : (j+1)*3]
-                sdf_j = sdf_expr_func(p_j)
-                penetration = ca.fmin(sdf_j, 0.0)
-                E_contact += 0.5 * k_contact * (penetration ** 2)
+    shape = np.array(grid.shape, dtype=int)
+    max_bound = origin + (shape - 1.0) * pitch
+    inv_pitch = 1.0 / pitch
 
-            objective = E_line + E_contact
-            nlp = {'x': X_sym, 'f': objective, 'p': ca.vcat([p_start_sym, p_end_sym])}
-            opts = {'ipopt.print_level': 0, 'ipopt.max_iter': max_iter, 'ipopt.tol': l_tol}
-            nlp_solver = ca.nlpsol('solver', 'ipopt', nlp, opts)
+    # 1. Fast O(N) precomputation of cubic B-spline coefficients (~1 ms)
+    coeffs = spline_filter(grid, order=3, mode='nearest')
 
-            def solve_casadi(x0, p):
-                sol = nlp_solver(x0=x0, p=p)
-                return {'x': np.array(sol['x']).flatten(), 'iter': -1}
+    # Store coefficients as a constant CasADi MX vector (supports MX symbolic indexing)
+    nx, ny, nz = int(shape[0]), int(shape[1]), int(shape[2])
+    coeffs_flat_mx = ca.MX(ca.DM(coeffs.ravel(order='C')))
 
-            return solve_casadi
+    p = ca.MX.sym("p", 3)
+    org_mx = ca.MX(ca.DM(origin))
+    max_mx = ca.MX(ca.DM(max_bound))
 
-        elif solver_type == 'newton':
-            p_sym = ca.MX.sym('p', 3)
-            phi_sym = sdf_expr_func(p_sym)
-            hess_sym, grad_sym = ca.hessian(phi_sym, p_sym)
+    # Clamp point to bounding box for smooth interior evaluation + exterior fallback
+    p_clamped = ca.fmin(ca.fmax(p, org_mx), max_mx)
 
-            P_mat_sym = ca.MX.sym('P_mat', 3, m)
-            eval_single = ca.Function('eval_sdf', [p_sym], [phi_sym, grad_sym, hess_sym])
-            eval_mapped = eval_single.map(m)
-            phi_all_sym, grad_all_sym, hess_all_sym = eval_mapped(P_mat_sym)
-            eval_sdf_batch = ca.Function(
-                'eval_sdf_batch',
-                [P_mat_sym],
-                [phi_all_sym, grad_all_sym, hess_all_sym]
-            )
+    # Continuous grid coordinates u in [0, shape - 1]
+    u = (p_clamped - org_mx) * inv_pitch
 
-            I3 = np.eye(3)
+    # Integer base index clamped to [1, shape - 3] so [base-1 .. base+2] is always valid
+    base_x = ca.fmin(ca.fmax(ca.floor(u[0]), 1.0), float(nx - 3))
+    base_y = ca.fmin(ca.fmax(ca.floor(u[1]), 1.0), float(ny - 3))
+    base_z = ca.fmin(ca.fmax(ca.floor(u[2]), 1.0), float(nz - 3))
 
-            def compute_forces_and_jacobian(X, p_start, p_end):
-                d_res, grad_res, hess_res = eval_sdf_batch(X.T)
-                d = np.array(d_res).flatten()
-                n = np.array(grad_res).T
-                H = np.array(hess_res).reshape(3, m, 3).transpose(1, 0, 2)
+    # Fractional offset t in [0, 1] (differentiable w.r.t. p)
+    tx = ca.fmin(ca.fmax(u[0] - base_x, 0.0), 1.0)
+    ty = ca.fmin(ca.fmax(u[1] - base_y, 0.0), 1.0)
+    tz = ca.fmin(ca.fmax(u[2] - base_z, 0.0), 1.0)
 
-                X_ext = np.vstack([p_start, X, p_end])
-                f_total = k_line * (X_ext[2:] - 2.0 * X_ext[1:-1] + X_ext[:-2])
+    wx = _casadi_cubic_bspline_weights(tx)  # (4x1)
+    wy = _casadi_cubic_bspline_weights(ty)  # (4x1)
+    wz = _casadi_cubic_bspline_weights(tz)  # (4x1)
 
-                in_contact = d < 0.0
-                nabla_fc = np.zeros((m, 3, 3))
+    # Gather all 64 flat indices in one vectorized MX expression
+    stride_x = ny * nz
+    stride_y = nz
 
-                if np.any(in_contact):
-                    d_c = d[in_contact, None]
-                    n_c = n[in_contact]
-                    H_c = H[in_contact]
+    idx_list = []
+    w_list = []
+    for i in range(4):
+        ix = base_x + (i - 1)
+        w_i = wx[i]
+        for j in range(4):
+            iy = base_y + (j - 1)
+            w_ij = w_i * wy[j]
+            for k in range(4):
+                iz = base_z + (k - 1)
+                idx_list.append(ix * stride_x + iy * stride_y + iz)
+                w_list.append(w_ij * wz[k])
 
-                    f_total[in_contact] += -k_contact * d_c * n_c
-                    nnT = n_c[:, :, None] * n_c[:, None, :]
-                    nabla_fc[in_contact] = -k_contact * nnT - k_contact * d_c[:, :, None] * H_c
+    flat_indices = ca.vertcat(*idx_list)     # (64x1 MX)
+    weights_64 = ca.vertcat(*w_list)         # (64x1 MX)
+    patch_64 = coeffs_flat_mx[flat_indices]  # Vectorized MX symbolic lookup
+    d_in = ca.dot(patch_64, weights_64)
 
-                return f_total, nabla_fc, in_contact
+    # Analytic exterior Euclidean distance outside the voxel AABB
+    diff = p - p_clamped
+    eps = 1e-16
+    dist_ext = ca.sqrt(ca.dot(diff, diff) + eps) - np.sqrt(eps)
 
-            def solve_newton(x0, p):
-                X = x0.reshape(m, 3).copy()
-                p_start = p[:3]
-                p_end = p[3:]
-
-                X_init_ext = np.vstack([p_start, X, p_end])
-                l_est = np.sum(np.linalg.norm(np.diff(X_init_ext, axis=0), axis=1))
-                f_tol = (k_line * max(l_est, 1e-6) / np.sqrt(m)) * l_tol
-
-                A_sub = np.broadcast_to(k_line * I3, (m, 3, 3)).copy()
-                C_sup = np.broadcast_to(k_line * I3, (m, 3, 3)).copy()
-                base_diag = (damping + 2.0 * k_line) * I3
-
-                f, nabla_fc, _ = compute_forces_and_jacobian(X, p_start, p_end)
-                f_norm = np.linalg.norm(f)
-
-                it = 0
-                for it in range(1, max_iter + 1):
-                    if f_norm < f_tol:
-                        break
-
-                    B_diag = base_diag[None, :, :] - nabla_fc
-                    delta_X = solve_block_tridiagonal(-A_sub, B_diag, -C_sup, f)
-
-                    alpha = 1.0
-                    for _ in range(10):
-                        X_cand = X + alpha * delta_X
-                        f_cand, nabla_fc_cand, _ = compute_forces_and_jacobian(
-                            X_cand, p_start, p_end
-                        )
-                        f_cand_norm = np.linalg.norm(f_cand)
-
-                        if f_cand_norm <= f_norm * 1.05 or alpha < 1e-3:
-                            break
-                        alpha *= 0.5
-
-                    X = X_cand
-                    f = f_cand
-                    nabla_fc = nabla_fc_cand
-                    f_norm = f_cand_norm
-
-                return {'x': X.flatten(), 'iter': it, 'f_norm': f_norm}
-
-            return solve_newton
-
-    return build_solver_with_sdf_expr
+    d_total = d_in + dist_ext
+    return ca.Function(f"{name_prefix}_eval", [p], [d_total])
 
 
-# =============================================================================
-# 4. Origin-Centered skrobot.sdf -> CasADi Symbolic SDF Bridge
-# =============================================================================
-def sdf_union(*sdf_funcs):
-    def _union(p):
-        d = sdf_funcs[0](p)
-        for f in sdf_funcs[1:]:
-            d = ca.fmin(d, f(p))
-        return d
-    return _union
+def build_casadi_boxsdf_func(sdf_obj, box_corner_radius=0.0, name_prefix="box_sdf"):
+    width = getattr(sdf_obj, '_width', getattr(sdf_obj, 'width', None))
+    half_ext = np.asarray(width, dtype=float) / 2.0
+    r = float(box_corner_radius)
+    if r > 0.0:
+        half_ext = np.maximum(half_ext - r, 1e-6)
+
+    p = ca.MX.sym("p", 3)
+    he_mx = ca.MX(ca.DM(half_ext))
+    eps = 1e-16
+
+    abs_p = ca.sqrt(p * p + eps)
+    q = abs_p - he_mx
+
+    q_pos = ca.fmax(q, 0.0)
+    ext_dist = ca.sqrt(ca.dot(q_pos, q_pos) + eps) - np.sqrt(eps)
+    int_dist = ca.fmin(ca.fmax(q[0], ca.fmax(q[1], q[2])), 0.0)
+
+    d = ext_dist + int_dist - r
+    return ca.Function(f"{name_prefix}_eval", [p], [d])
 
 
-def sdf_smooth_union(*sdf_funcs, k=0.05):
-    def _smooth_union_pair(f1, f2):
-        def _pair(p):
-            d1 = f1(p)
-            d2 = f2(p)
-            h = ca.fmax(k - ca.fabs(d1 - d2), 0.0) / k
-            return ca.fmin(d1, d2) - (h * h * h) * k / 6.0
-        return _pair
+def build_casadi_cylindersdf_func(sdf_obj, name_prefix="cyl_sdf"):
+    r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
+    half_h = float(getattr(sdf_obj, '_height', getattr(sdf_obj, 'height', None))) / 2.0
 
-    combined = sdf_funcs[0]
+    p = ca.MX.sym("p", 3)
+    eps = 1e-16
+
+    rho = ca.sqrt(p[0] * p[0] + p[1] * p[1] + eps)
+    d_xy = rho - r
+    d_z = ca.sqrt(p[2] * p[2] + eps) - half_h
+
+    w_xy = ca.fmax(d_xy, 0.0)
+    w_z = ca.fmax(d_z, 0.0)
+    ext_dist = ca.sqrt(w_xy * w_xy + w_z * w_z + eps) - np.sqrt(eps)
+    int_dist = ca.fmin(ca.fmax(d_xy, d_z), 0.0)
+
+    d = ext_dist + int_dist
+    return ca.Function(f"{name_prefix}_eval", [p], [d])
+
+
+def build_casadi_spheresdf_func(sdf_obj, name_prefix="sphere_sdf"):
+    r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
+
+    p = ca.MX.sym("p", 3)
+    eps = 1e-16
+    norm = ca.sqrt(ca.dot(p, p) + eps)
+    d = norm - r
+    return ca.Function(f"{name_prefix}_eval", [p], [d])
+
+
+def wrap_casadi_sdf_with_coords(local_func, coords, name_prefix="world_sdf"):
+    if callable(coords):
+        coords = coords()
+    if coords is None:
+        return local_func
+
+    t = np.asarray(coords.worldpos(), dtype=float)
+    R = np.asarray(coords.worldrot(), dtype=float)
+
+    if np.allclose(t, 0.0) and np.allclose(R, np.eye(3)):
+        return local_func
+
+    p_world = ca.MX.sym("p_world", 3)
+    t_mx = ca.MX(ca.DM(t))
+    R_mx = ca.MX(ca.DM(R))
+
+    p_local = ca.mtimes(R_mx.T, p_world - t_mx)
+    d = local_func(p_local)
+    return ca.Function(f"{name_prefix}_world", [p_world], [d])
+
+
+def casadi_sdf_union(*sdf_funcs, name_prefix="union_sdf"):
+    p = ca.MX.sym("p", 3)
+    d = sdf_funcs[0](p)
     for f in sdf_funcs[1:]:
-        combined = _smooth_union_pair(combined, f)
-    return combined
+        d = ca.fmin(d, f(p))
+    return ca.Function(f"{name_prefix}_eval", [p], [d])
 
 
-def _wrap_relative_pose(sdf_func, rel_coords):
-    """
-    If rel_coords is identity (at origin), return sdf_func directly without
-    adding any coordinate transformation nodes. Otherwise, transform p into
-    the sub-SDF's local frame relative to the anchor frame.
-    """
-    R_rel = rel_coords.worldrot()
-    t_rel = rel_coords.worldpos()
-    if np.allclose(R_rel, np.eye(3)) and np.allclose(t_rel, np.zeros(3)):
-        return sdf_func
-
-    R_mx = ca.MX(R_rel)
-    t_mx = ca.MX(t_rel)
-    return lambda p: sdf_func(ca.mtimes(R_mx.T, p - t_mx))
+def casadi_sdf_smooth_union(*sdf_funcs, k=0.05, name_prefix="smooth_union_sdf"):
+    p = ca.MX.sym("p", 3)
+    d = sdf_funcs[0](p)
+    for f in sdf_funcs[1:]:
+        d2 = f(p)
+        diff = d - d2
+        abs_diff = ca.fabs(diff)
+        h = ca.fmax(k - abs_diff, 0.0) / k
+        d = ca.fmin(d, d2) - (h ** 3) * k / 6.0
+    return ca.Function(f"{name_prefix}_eval", [p], [d])
 
 
 def skrobot_sdf_to_casadi_sdf(
     sdf_obj,
-    anchor_frame=None,
     box_corner_radius=0.0,
     smooth_union_k=None,
+    _counter=None,
 ):
-    """
-    Convert an skrobot.sdf object (BoxSDF, CylinderSDF, SphereSDF, GridSDF,
-    or UnionSDF) into a differentiable CasADi symbolic SDF p -> phi(p)
-    evaluated in `anchor_frame` (or at the SDF's own origin if None).
-    """
+    if _counter is None:
+        _counter = [0]
+    idx = _counter[0]
+    _counter[0] += 1
+
     if isinstance(sdf_obj, UnionSDF):
         sub_funcs = [
             skrobot_sdf_to_casadi_sdf(
                 sub,
-                anchor_frame=anchor_frame,
                 box_corner_radius=box_corner_radius,
                 smooth_union_k=smooth_union_k,
+                _counter=_counter,
             )
             for sub in sdf_obj.sdf_list
         ]
         if smooth_union_k is not None and smooth_union_k > 0.0:
-            return sdf_smooth_union(*sub_funcs, k=smooth_union_k)
-        return sdf_union(*sub_funcs)
+            return casadi_sdf_smooth_union(
+                *sub_funcs, k=smooth_union_k, name_prefix=f"smooth_union_{idx}"
+            )
+        return casadi_sdf_union(*sub_funcs, name_prefix=f"union_{idx}")
 
-    # Build pure origin-centered SDF expression first
     if isinstance(sdf_obj, CylinderSDF):
-        r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
-        h = float(getattr(sdf_obj, '_height', getattr(sdf_obj, 'height', None)))
-
-        def base_sdf(p):
-            d_xy = ca.sqrt(p[0]**2 + p[1]**2) - r
-            return ca.fmax(d_xy, ca.fabs(p[2]) - h / 2.0)
-
+        local_func = build_casadi_cylindersdf_func(sdf_obj, name_prefix=f"cyl_{idx}")
     elif isinstance(sdf_obj, BoxSDF):
-        width = getattr(sdf_obj, '_width', getattr(sdf_obj, 'width', None))
-        half_ext = np.asarray(width, dtype=float) / 2.0
-        r = float(box_corner_radius)
-        if r > 0.0:
-            half_ext = np.maximum(half_ext - r, 1e-6)
-        sx, sy, sz = half_ext
-
-        def base_sdf(p):
-            q = ca.fabs(p) - ca.vertcat(sx, sy, sz)
-            ext_dist = ca.norm_2(ca.fmax(q, 0.0))
-            int_dist = ca.fmin(ca.fmax(q[0], ca.fmax(q[1], q[2])), 0.0)
-            return ext_dist + int_dist - r
-
+        local_func = build_casadi_boxsdf_func(
+            sdf_obj, box_corner_radius=box_corner_radius, name_prefix=f"box_{idx}"
+        )
     elif isinstance(sdf_obj, SphereSDF):
-        r = float(getattr(sdf_obj, '_radius', getattr(sdf_obj, 'radius', None)))
-
-        def base_sdf(p):
-            return ca.norm_2(p) - r
-
+        local_func = build_casadi_spheresdf_func(sdf_obj, name_prefix=f"sphere_{idx}")
     elif isinstance(sdf_obj, GridSDF):
-        raw_grid = getattr(sdf_obj, '_sdf', None)
-        if raw_grid is None and hasattr(sdf_obj, 'itp'):
-            raw_grid = sdf_obj.itp.values
-        grid_data = np.asarray(raw_grid, dtype=float)
-
-        if hasattr(sdf_obj, 'itp') and hasattr(sdf_obj.itp, 'grid'):
-            x_grid, y_grid, z_grid = [np.asarray(g, dtype=float) for g in sdf_obj.itp.grid]
-            x_min, y_min, z_min = x_grid[0], y_grid[0], z_grid[0]
-            x_max, y_max, z_max = x_grid[-1], y_grid[-1], z_grid[-1]
-        else:
-            nx, ny, nz = grid_data.shape
-            origin = getattr(sdf_obj, 'origin', getattr(sdf_obj, '_origin'))
-            res = getattr(sdf_obj, 'resolution', getattr(sdf_obj, '_resolution'))
-            x_min, y_min, z_min = origin
-            x_max = x_min + res * (nx - 1)
-            y_max = y_min + res * (ny - 1)
-            z_max = z_min + res * (nz - 1)
-            x_grid = np.linspace(x_min, x_max, nx)
-            y_grid = np.linspace(y_min, y_max, ny)
-            z_grid = np.linspace(z_min, z_max, nz)
-
-
-        lut_name = f'grid_sdf_lut_{id(sdf_obj)}'
-        lut = ca.interpolant(lut_name, 'linear', [x_grid, y_grid, z_grid], grid_data.ravel(order='F'))
-        # lut = ca.interpolant(lut_name, 'bspline', [x_grid, y_grid, z_grid], grid_data.ravel(order='F'))
-
-        p_min = ca.vertcat(x_min, y_min, z_min)
-        p_max = ca.vertcat(x_max, y_max, z_max)
-
-        def base_sdf(p):
-            p_clamped = ca.fmin(ca.fmax(p, p_min), p_max)
-            outside_dist = ca.norm_2(p - p_clamped)
-            return lut(p_clamped) + outside_dist
-
+        local_func = build_casadi_gridsdf_func(sdf_obj, name_prefix=f"grid_{idx}")
     else:
         raise NotImplementedError(f"Unsupported skrobot SDF class: {type(sdf_obj)}")
 
-    # Apply relative transform only if sdf_obj is offset from anchor_frame
-    if anchor_frame is not None and isinstance(sdf_obj, Coordinates):
-        rel_coords = anchor_frame.transformation(sdf_obj.copy_worldcoords())
-        return _wrap_relative_pose(base_sdf, rel_coords)
-
-    return base_sdf
+    coords = getattr(sdf_obj, 'coords', None)
+    if coords is not None:
+        return wrap_casadi_sdf_with_coords(
+            local_func, coords, name_prefix=f"sdf_{idx}"
+        )
+    return local_func
 
 
 # =============================================================================
-# 5. Viser Visualization Helpers
+# 3. CasADi + IPOPT Tendon Wrapping Solver (Full Automatic Differentiation)
+# =============================================================================
+def create_casadi_ipopt_tendon_solver(
+    m,
+    sdf_casadi_func,
+    k_line=1.0,
+    k_contact=10.0,
+    l_tol=1e-8,
+    max_iter=200,
+    ipopt_print_level=0,
+):
+    # Purely symbolic decision vector x_vec (3*m x 1) as required by ca.nlpsol
+    x_vec = ca.MX.sym("x", 3 * m)
+    p_param = ca.MX.sym("p", 6)
+
+    # Reshape x_vec (row-major [x0,y0,z0, x1,y1,z1, ...]) into (3 x m) matrix
+    X_mat = ca.reshape(x_vec, 3, m)
+    p_start = p_param[0:3]
+    p_end = p_param[3:6]
+
+    X_ext = ca.horzcat(p_start, X_mat, p_end)
+
+    # 1. Elastic spring potential energy
+    diffs = X_ext[:, 1:] - X_ext[:, :-1]
+    E_line = 0.5 * k_line * ca.sumsqr(diffs)
+
+    # 2. Contact penalty potential energy
+    sdf_map = sdf_casadi_func.map(m)
+    d_vec = sdf_map(X_mat)
+    penetration = ca.fmin(d_vec, 0.0)
+    E_contact = 0.5 * k_contact * ca.sumsqr(penetration)
+
+    total_energy = E_line + E_contact
+
+    nlp = {
+        "x": x_vec,
+        "p": p_param,
+        "f": total_energy,
+    }
+
+    opts = {
+        "print_time": True,
+        "ipopt.print_level": ipopt_print_level,
+        "ipopt.max_iter": max_iter,
+        "ipopt.tol": l_tol,
+        "ipopt.acceptable_tol": l_tol * 10.0,
+        "ipopt.hessian_approximation": "exact",
+        "ipopt.sb": "yes",
+    }
+
+    ipopt_solver = ca.nlpsol("tendon_ipopt", "ipopt", nlp, opts)
+
+    grad_f = ca.gradient(total_energy, x_vec)
+    grad_fn = ca.Function("grad_fn", [x_vec, p_param], [ca.norm_2(grad_f)])
+
+    def solve(x0, p):
+        res = ipopt_solver(x0=x0, p=p)
+        x_opt = np.asarray(res["x"]).flatten()
+        stats = ipopt_solver.stats()
+        f_norm = float(grad_fn(x_opt, p))
+        return {
+            "x": x_opt,
+            "iter": stats.get("iter_count", -1),
+            "f_norm": f_norm,
+            "success": stats.get("success", False),
+            "return_status": stats.get("return_status", ""),
+        }
+
+    return solve
+
+
+# =============================================================================
+# 4. Viser Visualization Helpers
 # =============================================================================
 def add_coords_path(
     viewer,
@@ -350,7 +372,6 @@ def add_coords_path(
     color=(255, 0, 0),
     line_width=3.0,
 ):
-    """Add a 3D path defined by a list of Coordinates."""
     if len(coords_list) < 2:
         raise ValueError("At least two Coordinates are required.")
 
@@ -372,39 +393,31 @@ def add_coords_path(
     return handle
 
 
-# Knee joint angle calculation (closed link)
 def beta_acute(alpha):
-    return 2.0 * np.arctan(((3-2*np.sqrt(2)) * np.sin(alpha)) / (1-np.cos(alpha)))
-
+    return 2.0 * np.arctan(((3 - 2 * np.sqrt(2)) * np.sin(alpha)) / (1 - np.cos(alpha)))
 
 
 # =============================================================================
-# 6. Main Execution
+# 5. Main Execution
 # =============================================================================
 def main():
-    SOLVER_TYPE = 'newton'  # Either 'newton' or 'casadi'
-
-    # Parallel links as cruciate ligaments
-    robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf") # Tibia
-    robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf") # Femur
+    robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf")
+    robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf")
 
     ik_tip = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.75, 0.75, 0.75, 0.5))
     ik_tip.translate((0, 0, 0))
     robot_ik_model.ee_link.assoc(ik_tip, relative_coords='local')
 
-    ## Femur link attach
     femur_link = skrobot.model.MeshLink('./urdf/femur_sdf.stl', with_sdf=True)
     femur_link.set_color([0.75, 0.75, 0.75, 0.5])
     femur_link.translate((0.0, 0.015, 0.0))
     robot_ik_model.ee_link.assoc(femur_link, relative_coords='local')
 
-    ## Tibia link attach
     tibia_link = skrobot.model.MeshLink('./urdf/tibia_sdf.stl', with_sdf=True)
     tibia_link.set_color([0.75, 0.75, 0.75, 0.5])
     tibia_link.translate((0.0, 0.0, 0.016))
     robot_fk_model.tibia.assoc(tibia_link, relative_coords='local')
 
-    ## Tibia ligament attachment points
     attachment_tibia_side = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
     attachment_tibia_side.translate((0, 0.035, 0.015))
     robot_fk_model.tibia.assoc(attachment_tibia_side, relative_coords='local')
@@ -417,14 +430,17 @@ def main():
     attachment_tibia_backward.translate((-0.01, 0.02, -0.01))
     robot_fk_model.tibia.assoc(attachment_tibia_backward, relative_coords='local')
 
-    attachment_tibia_list = [attachment_tibia_side, attachment_tibia_forward, attachment_tibia_backward]
+    attachment_tibia_list = [
+        attachment_tibia_side,
+        attachment_tibia_forward,
+        attachment_tibia_backward,
+    ]
 
-    ## Femur ligament attachment points
     attachment_femur_list = []
     circle_points = 6
     for i in range(circle_points):
         radius = 0.015
-        angle_offset = np.pi/2
+        angle_offset = np.pi / 2
         angle = -i * 2 * np.pi / circle_points + angle_offset
         attachment_femur = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
         attachment_femur.translate((radius * np.cos(angle), 0.035, radius * np.sin(angle)))
@@ -436,138 +452,92 @@ def main():
     robot_ik_model.ee_link.assoc(attachment_femur_distant, relative_coords='local')
     attachment_femur_list.append(attachment_femur_distant)
 
-    ## Ligament via points
-    # Femur side
     ligament_via_femur = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
     ligament_via_femur.translate((0.0, 0.05, 0.0))
     robot_ik_model.ee_link.assoc(ligament_via_femur, relative_coords='local')
 
-    # Tibia side
     ligament_via_tibia = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
     ligament_via_tibia.translate((0.0, 0.05, 0.0))
     robot_fk_model.tibia.assoc(ligament_via_tibia, relative_coords='local')
 
-    #joint update
-    # alpha = 0.285 # for yaw test
-    alpha = np.pi * 1.0 / 4.0 # for pitch test
+    alpha = np.pi * 1.0 / 32.0
     beta = beta_acute(alpha)
     theta = -alpha + beta
 
     robot_fk_model.joint2.joint_angle(alpha - np.pi)
     robot_ik_model.joint1.joint_angle(-beta_acute(alpha))
     robot_ik_model.joint2.joint_angle(alpha - np.pi)
-    robot_fk_model.joint3.joint_angle(-np.pi*0/4)
+    robot_fk_model.joint3.joint_angle(-np.pi * 0 / 4)
 
-
-
-    # 1. Define Cylinder and Box obstacles in world coordinates
-    obs_cyl = Cylinder(radius=0.035, height=0.15, face_colors=[100, 180, 255, 160], with_sdf=True)
-    obs_cyl.translate([0.025, 0.01, 0.0])
-    obs_cyl.rotate(np.deg2rad(15), 'x')
-
-    obs_box = Box(extents=[0.06, 0.055, 0.15], face_colors=[255, 180, 100, 160], with_sdf=True)
-    obs_box.translate([-0.025, 0.015, 0.0])
-    obs_box.rotate(np.deg2rad(25), 'z')
-
-    # Use built-in skrobot .sdf objects and combine them with UnionSDF
     union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
 
-    # Choose obs_cyl as the anchor frame:
-    # - obs_cyl's SDF stays purely origin-centered with zero transform overhead
-    # - waypoints are inverse-transformed into obs_cyl's local frame
-    anchor_frame = obs_cyl.copy_worldcoords()
-
-    target_sdf = skrobot_sdf_to_casadi_sdf(
+    t_build = time.perf_counter()
+    target_sdf_casadi = skrobot_sdf_to_casadi_sdf(
         union_sdf,
-        anchor_frame=anchor_frame,
-        box_corner_radius=0.02,
-        smooth_union_k=0.06,
+        box_corner_radius=0.002,
+        smooth_union_k=0.006,
     )
+    print(f"[CASADI SDF BUILD] Built in {(time.perf_counter() - t_build) * 1000.0:.2f} ms")
 
-    # 2. Define initial waypoints in world coordinates as a list of Coordinates
-    waypoint_coords_world = [
-        Coordinates(pos=[0.1, 0.0, 0.0]),
-        Coordinates(pos=[0.0, 0.1, 0.01]),
-        Coordinates(pos=[-0.1, 0.0, 0.0]),
+    waypoint_coords = [
+        Coordinates(pos=attachment_femur_list[5].worldpos()),
+        Coordinates(pos=ligament_via_femur.worldpos()),
+        Coordinates(pos=ligament_via_tibia.worldpos()),
+        Coordinates(pos=attachment_tibia_list[2].worldpos()),
     ]
 
-    # Inverse-transform waypoints into anchor_frame before solving
-    keypoints_local = np.array([
-        anchor_frame.inverse_transform_vector(c.worldpos())
-        for c in waypoint_coords_world
-    ])
+    keypoints = np.array([c.worldpos() for c in waypoint_coords])
 
     segments = 40
-    keysegments = len(keypoints_local) - 1
-    tendon_points_local = divide_segment_with_waypoints(
-        keypoints_local, split_with_remainder_at_end(segments, keysegments)
+    keysegments = len(keypoints) - 1
+    tendon_points_init = divide_segment_with_waypoints(
+        keypoints, split_with_remainder_at_end(segments, keysegments)
     )
 
-
-
-    all_points_local = tendon_points_local.copy().reshape(tendon_points_local.size)
-    iter_points_init = all_points_local[3:-3]
-    p_start_val = all_points_local[:3]
-    p_end_val = all_points_local[-3:]
+    all_points = tendon_points_init.copy().reshape(tendon_points_init.size)
+    iter_points_init = all_points[3:-3]
+    p_start_val = all_points[:3]
+    p_end_val = all_points[-3:]
     m = int(len(iter_points_init) / 3)
 
-    # 3. Initialize and run the solver in anchor_frame
-    solver_factory = create_tendon_solver(
+    solver = create_casadi_ipopt_tendon_solver(
         m=m,
-        solver_type=SOLVER_TYPE,
+        sdf_casadi_func=target_sdf_casadi,
         k_line=1.0,
         k_contact=10.0,
         l_tol=1e-8,
-        max_iter=200
+        max_iter=200,
+        ipopt_print_level=0,
     )
-    solver = solver_factory(target_sdf)
 
     p_param = np.concatenate([p_start_val, p_end_val])
     t0 = time.perf_counter()
     sol = solver(x0=iter_points_init, p=p_param)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    x_opt_local = sol['x']
-    tendon_points_opt_local = np.concatenate(
-        [p_start_val, x_opt_local, p_end_val]
+    x_opt = sol['x']
+    tendon_points_opt = np.concatenate(
+        [p_start_val, x_opt, p_end_val]
     ).reshape(-1, 3)
-    print(f"[{SOLVER_TYPE.upper()}] Finished in {elapsed_ms:.2f} ms (iters: {sol['iter']})")
+    print(
+        f"[CASADI IPOPT AD] Finished in {elapsed_ms:.2f} ms "
+        f"(iters: {sol['iter']}, f_norm: {sol['f_norm']:.3e}, status: {sol['return_status']})"
+    )
 
-    # 4. Transform optimized path back to world coordinates for visualization
-    tendon_points_init_world = anchor_frame.transform_vector(tendon_points_local)
-    tendon_points_opt_world = anchor_frame.transform_vector(tendon_points_opt_local)
-    keypoints_world = anchor_frame.transform_vector(keypoints_local)
-
-
-    # 5. Visualize in world coordinates with ViserViewer
     viewer = ViserViewer()
+
     @viewer._server.on_client_connect
     def _(client) -> None:
-        client.camera.position = (0.25, 0.25, 0.20)  # camera position (m)
-        client.camera.look_at = (0.0, 0.0, 0.0)       # lookat (m)
-
-    viewer.add(obs_cyl)
-    viewer.add(obs_box)
+        client.camera.position = (0.25, 0.25, 0.20)
+        client.camera.look_at = (0.0, 0.0, 0.0)
 
     viewer.add(robot_fk_model)
     viewer.add(robot_ik_model)
-
     viewer.add(femur_link)
     viewer.add(tibia_link)
 
-    for attachment_tibia in attachment_tibia_list:
-        viewer.add(attachment_tibia)
-
-    for attachment_femur in attachment_femur_list:
-        viewer.add(attachment_femur)
-
-    viewer.add(ligament_via_femur)
-    viewer.add(ligament_via_tibia)
-
-
-
-    init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init_world]
-    opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt_world]
+    init_coords_list = [Coordinates(pos=pt) for pt in tendon_points_init]
+    opt_coords_list = [Coordinates(pos=pt) for pt in tendon_points_opt]
 
     add_coords_path(
         viewer,
@@ -585,14 +555,8 @@ def main():
     )
 
     viewer._server.scene.add_point_cloud(
-        name="/tendon_nodes",
-        points=tendon_points_opt_world.astype(np.float32),
-        colors=(255, 220, 0),
-        point_size=0.0025,
-    )
-    viewer._server.scene.add_point_cloud(
         name="/waypoints",
-        points=keypoints_world.astype(np.float32),
+        points=keypoints.astype(np.float32),
         colors=(0, 220, 100),
         point_size=0.004,
     )
