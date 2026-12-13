@@ -1,48 +1,9 @@
-import time
-import numpy as np
+from typing import Any, Dict
 import numba as nb
-from scipy.ndimage import spline_filter
-
-import skrobot
-from skrobot.coordinates import Coordinates
-from skrobot.model.primitives import Box, Cylinder, MeshLink
+import numpy as np
 from skrobot.sdf import BoxSDF, CylinderSDF, GridSDF, SphereSDF, UnionSDF
-from skrobot.viewers import ViserViewer
+from .common import compute_tendon_length, extract_gridsdf_bspline_data
 
-
-# =============================================================================
-# 1. Common Helper Functions
-# =============================================================================
-def split_with_remainder_at_end(total: int, n_parts: int) -> np.ndarray:
-    base = total // n_parts
-    remainder = total % n_parts
-    parts = np.full(n_parts, base, dtype=int)
-    parts[-1] += remainder
-    return parts
-
-
-def divide_segment_with_waypoints(points, divisions):
-    if len(divisions) != len(points) - 1:
-        raise ValueError("len(divisions) should be equal to len(points) - 1.")
-    all_points = []
-    for i in range(len(divisions)):
-        start = np.array(points[i])
-        end = np.array(points[i + 1])
-        n = divisions[i]
-        segment = np.linspace(start, end, n + 1)
-        if i != 0:
-            segment = segment[1:]
-        all_points.append(segment)
-    return np.vstack(all_points)
-
-
-def beta_acute(alpha):
-    return 2.0 * np.arctan(((3 - 2 * np.sqrt(2)) * np.sin(alpha)) / (1 - np.cos(alpha)))
-
-
-# =============================================================================
-# 2. Numba (@njit) Kernels: Cubic B-Spline, Primitives, Union, Block Thomas
-# =============================================================================
 SDF_GRID = 0
 SDF_SPHERE = 1
 SDF_BOX = 2
@@ -57,26 +18,10 @@ def _bspline_basis_1d(t):
     omt2 = omt * omt
     omt3 = omt2 * omt
 
-    w0_0 = omt3 / 6.0
-    w0_1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
-    w0_2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0
-    w0_3 = t3 / 6.0
-
-    w1_0 = -0.5 * omt2
-    w1_1 = 1.5 * t2 - 2.0 * t
-    w1_2 = -1.5 * t2 + t + 0.5
-    w1_3 = 0.5 * t2
-
-    w2_0 = omt
-    w2_1 = 3.0 * t - 2.0
-    w2_2 = -3.0 * t + 1.0
-    w2_3 = t
-
-    return (
-        (w0_0, w0_1, w0_2, w0_3),
-        (w1_0, w1_1, w1_2, w1_3),
-        (w2_0, w2_1, w2_2, w2_3),
-    )
+    w0 = (omt3 / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0, t3 / 6.0)
+    w1 = (-0.5 * omt2, 1.5 * t2 - 2.0 * t, -1.5 * t2 + t + 0.5, 0.5 * t2)
+    w2 = (omt, 3.0 * t - 2.0, -3.0 * t + 1.0, t)
+    return w0, w1, w2
 
 
 @nb.njit(fastmath=True)
@@ -85,24 +30,9 @@ def _eval_grid_inside_single(px, py, pz, coeffs, origin, shape, inv_pitch, inv_p
     uy = (py - origin[1]) * inv_pitch
     uz = (pz - origin[2]) * inv_pitch
 
-    bx = int(np.floor(ux))
-    by = int(np.floor(uy))
-    bz = int(np.floor(uz))
-
-    if bx < 1:
-        bx = 1
-    elif bx > shape[0] - 3:
-        bx = shape[0] - 3
-
-    if by < 1:
-        by = 1
-    elif by > shape[1] - 3:
-        by = shape[1] - 3
-
-    if bz < 1:
-        bz = 1
-    elif bz > shape[2] - 3:
-        bz = shape[2] - 3
+    bx = min(max(int(np.floor(ux)), 1), shape[0] - 3)
+    by = min(max(int(np.floor(uy)), 1), shape[1] - 3)
+    bz = min(max(int(np.floor(uz)), 1), shape[2] - 3)
 
     tx = min(max(ux - bx, 0.0), 1.0)
     ty = min(max(uy - by, 0.0), 1.0)
@@ -192,9 +122,7 @@ def _eval_grid_single(px, py, pz, coeffs, origin, max_bound, shape, inv_pitch, i
         ux = dx * inv_dist
         uy = dy * inv_dist
         uz = dz * inv_dist
-        g[0] = ux
-        g[1] = uy
-        g[2] = uz
+        g[0], g[1], g[2] = ux, uy, uz
 
         H[0, 0] = (1.0 - ux * ux) * inv_dist
         H[1, 1] = (1.0 - uy * uy) * inv_dist
@@ -203,9 +131,7 @@ def _eval_grid_single(px, py, pz, coeffs, origin, max_bound, shape, inv_pitch, i
         H[0, 2] = H[2, 0] = (-ux * uz) * inv_dist
         H[1, 2] = H[2, 1] = (-uy * uz) * inv_dist
     else:
-        g[0] = g_bnd[0]
-        g[1] = g_bnd[1]
-        g[2] = g_bnd[2]
+        g[0], g[1], g[2] = g_bnd[0], g_bnd[1], g_bnd[2]
 
     return d, g, H
 
@@ -356,13 +282,9 @@ def _eval_union_world_single(
             diff = d - d2
             abs_diff = abs(diff)
             if d2 < d:
-                d_base = d2
-                g_base = g2
-                H_base = H2
+                d_base, g_base, H_base = d2, g2, H2
             else:
-                d_base = d
-                g_base = g
-                H_base = H
+                d_base, g_base, H_base = d, g, H
 
             if abs_diff < smooth_k:
                 h = (smooth_k - abs_diff) / smooth_k
@@ -386,14 +308,10 @@ def _eval_union_world_single(
                 g = g_new
                 H = H_new
             else:
-                d = d_base
-                g = g_base
-                H = H_base
+                d, g, H = d_base, g_base, H_base
         else:
             if d2 < d:
-                d = d2
-                g = g2
-                H = H2
+                d, g, H = d2, g2, H2
 
     return d, g, H
 
@@ -528,13 +446,11 @@ def _compute_forces_and_jacobian_numba(
 
 @nb.njit(fastmath=True)
 def solve_tendon_newton_numba(
-    x0_flat, p_flat, m, k_line, k_contact, damping, l_tol, max_iter,
+    x0_flat, p_start, p_end, m, k_line, k_contact, damping, l_tol, max_iter,
     smooth_k, types, params, t_vecs, R_mats, grid_indices,
     grids_coeffs, grids_origin, grids_max_bound, grids_shape, grids_inv_pitch, grids_inv_pitch2
 ):
     X = x0_flat.reshape((m, 3)).copy()
-    p_start = p_flat[:3]
-    p_end = p_flat[3:]
 
     l_est = 0.0
     for i in range(m + 1):
@@ -597,11 +513,10 @@ def solve_tendon_newton_numba(
     return X.reshape(m * 3), it, f_norm
 
 
-# =============================================================================
-# 3. SDF Compiler
-# =============================================================================
 class NumbaSDFBundle:
-    def __init__(self, sdf_obj, box_corner_radius=0.0, smooth_union_k=0.0):
+    """Flattened, JIT-friendly SDF structure with zero-recompilation pose updates."""
+
+    def __init__(self, sdf_obj, box_corner_radius: float = 0.0, smooth_union_k: float = 0.0):
         self.box_corner_radius = float(box_corner_radius)
         self.smooth_union_k = float(smooth_union_k) if smooth_union_k is not None else 0.0
 
@@ -620,13 +535,13 @@ class NumbaSDFBundle:
             if isinstance(obj, GridSDF):
                 self.types[idx] = SDF_GRID
                 self.grid_indices[idx] = len(grid_list)
-                grid_list.append(self._extract_grid_data(obj))
+                grid_list.append(extract_gridsdf_bspline_data(obj))
             elif isinstance(obj, SphereSDF):
                 self.types[idx] = SDF_SPHERE
-                self.params[idx, 0] = float(getattr(obj, '_radius', getattr(obj, 'radius', 0.0)))
+                self.params[idx, 0] = float(getattr(obj, "_radius", getattr(obj, "radius", 0.0)))
             elif isinstance(obj, BoxSDF):
                 self.types[idx] = SDF_BOX
-                width = getattr(obj, '_width', getattr(obj, 'width', None))
+                width = getattr(obj, "_width", getattr(obj, "width", None))
                 half_ext = np.asarray(width, dtype=np.float64) / 2.0
                 if self.box_corner_radius > 0.0:
                     half_ext = np.maximum(half_ext - self.box_corner_radius, 1e-6)
@@ -634,8 +549,8 @@ class NumbaSDFBundle:
                 self.params[idx, 3] = self.box_corner_radius
             elif isinstance(obj, CylinderSDF):
                 self.types[idx] = SDF_CYLINDER
-                self.params[idx, 0] = float(getattr(obj, '_radius', getattr(obj, 'radius', 0.0)))
-                self.params[idx, 1] = float(getattr(obj, '_height', getattr(obj, 'height', 0.0))) / 2.0
+                self.params[idx, 0] = float(getattr(obj, "_radius", getattr(obj, "radius", 0.0)))
+                self.params[idx, 1] = float(getattr(obj, "_height", getattr(obj, "height", 0.0))) / 2.0
             else:
                 raise NotImplementedError(f"Unsupported SDF class: {type(obj)}")
 
@@ -659,45 +574,16 @@ class NumbaSDFBundle:
 
         self.update_poses()
 
-    def _flatten_sdf(self, obj):
+    def _flatten_sdf(self, obj) -> None:
         if isinstance(obj, UnionSDF):
             for sub in obj.sdf_list:
                 self._flatten_sdf(sub)
         else:
             self._sdf_objs.append(obj)
 
-    def _extract_grid_data(self, sdf_obj):
-        origin = None
-        for attr in ('origin', '_origin'):
-            if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
-                origin = np.asarray(getattr(sdf_obj, attr), dtype=np.float64)
-                break
-
-        pitch = None
-        for attr in ('resolution', '_resolution', 'pitch', '_pitch'):
-            if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
-                pitch = float(getattr(sdf_obj, attr))
-                break
-
-        grid = None
-        for attr in ('_data', 'data', 'sdf_data', '_sdf_data', 'sdf_grid', '_sdf_grid'):
-            if hasattr(sdf_obj, attr) and getattr(sdf_obj, attr) is not None:
-                grid = np.asarray(getattr(sdf_obj, attr), dtype=np.float64)
-                break
-
-        if grid is None or grid.ndim != 3:
-            raise ValueError("Invalid 3D grid in GridSDF")
-
-        shape = np.array(grid.shape, dtype=np.int64)
-        max_bound = origin + (shape - 1) * pitch
-        coeffs = np.ascontiguousarray(spline_filter(grid, order=3, mode='nearest'), dtype=np.float64)
-        inv_pitch = 1.0 / pitch
-        inv_pitch2 = inv_pitch * inv_pitch
-        return (coeffs, origin, max_bound, shape, inv_pitch, inv_pitch2)
-
-    def update_poses(self):
+    def update_poses(self) -> None:
         for idx, obj in enumerate(self._sdf_objs):
-            coords = getattr(obj, 'coords', None)
+            coords = getattr(obj, "coords", None)
             if callable(coords):
                 coords = coords()
             if coords is None:
@@ -708,248 +594,71 @@ class NumbaSDFBundle:
                 self.R_mats[idx] = coords.worldrot()
 
 
-def create_numba_tendon_solver(
-    m,
-    sdf_bundle: NumbaSDFBundle,
-    k_line=1.0,
-    k_contact=10.0,
-    damping=None,
-    l_tol=1e-8,
-    max_iter=200,
-):
-    if damping is None:
-        damping = 10.0 * k_line / (m ** 2)
+class NumbaTendonSolver:
+    """Numba-accelerated damped Newton solver matching NumpyTendonSolver's interface."""
 
-    def solve(x0, p):
-        x0_c = np.ascontiguousarray(x0, dtype=np.float64)
-        p_c = np.ascontiguousarray(p, dtype=np.float64)
+    def __init__(
+        self,
+        sdf_obj,
+        m: int,
+        k_line: float = 1.0,
+        k_contact: float = 10.0,
+        damping: float = None,
+        l_tol: float = 1e-8,
+        max_iter: int = 200,
+        box_corner_radius: float = 0.0,
+        smooth_union_k: float = 0.0,
+    ):
+        self.m = int(m)
+        self.k_line = float(k_line)
+        self.k_contact = float(k_contact)
+        self.damping = float(damping) if damping is not None else 10.0 * self.k_line / (self.m ** 2)
+        self.l_tol = float(l_tol)
+        self.max_iter = int(max_iter)
+        self.sdf_bundle = NumbaSDFBundle(
+            sdf_obj=sdf_obj,
+            box_corner_radius=box_corner_radius,
+            smooth_union_k=smooth_union_k,
+        )
+
+    def update_poses(self) -> None:
+        self.sdf_bundle.update_poses()
+
+    def solve(self, x0: np.ndarray, p_start: np.ndarray, p_end: np.ndarray) -> Dict[str, Any]:
+        x0_c = np.ascontiguousarray(x0, dtype=np.float64).reshape(-1)
+        p_s = np.ascontiguousarray(p_start, dtype=np.float64).reshape(3)
+        p_e = np.ascontiguousarray(p_end, dtype=np.float64).reshape(3)
+
         x_opt, it, f_norm = solve_tendon_newton_numba(
-            x0_c, p_c, int(m), float(k_line), float(k_contact), float(damping),
-            float(l_tol), int(max_iter), sdf_bundle.smooth_union_k,
-            sdf_bundle.types, sdf_bundle.params, sdf_bundle.t_vecs, sdf_bundle.R_mats,
-            sdf_bundle.grid_indices, sdf_bundle.grids_coeffs, sdf_bundle.grids_origin,
-            sdf_bundle.grids_max_bound, sdf_bundle.grids_shape,
-            sdf_bundle.grids_inv_pitch, sdf_bundle.grids_inv_pitch2
-        )
-        return {'x': x_opt, 'iter': it, 'f_norm': f_norm}
-
-    return solve
-
-
-# =============================================================================
-# 4. Viser Visualization Helpers
-# =============================================================================
-def update_path_line_segments(
-    viewer,
-    points_3d,
-    name="/trajectory",
-    color=(255, 0, 0),
-    line_width=3.0,
-):
-    """Update or create line segments directly from an (N, 3) ndarray."""
-    if points_3d.shape[0] < 2:
-        raise ValueError("At least two points are required.")
-
-    pts = np.asarray(points_3d, dtype=np.float32)
-    segments = np.stack([pts[:-1], pts[1:]], axis=1)
-
-    return viewer._server.scene.add_line_segments(
-        name=name,
-        points=segments,
-        colors=color,
-        line_width=line_width,
-    )
-
-
-# =============================================================================
-# 5. Main Execution (100-step Joint Sweep Loop)
-# =============================================================================
-def main():
-    robot_fk_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_fk.urdf")
-    robot_ik_model = skrobot.models.urdf.RobotModelFromURDF(urdf_file="./urdf/two_link_ik.urdf")
-
-    ik_tip = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.75, 0.75, 0.75, 0.5))
-    ik_tip.translate((0, 0, 0))
-    robot_ik_model.ee_link.assoc(ik_tip, relative_coords='local')
-
-    femur_link = skrobot.model.MeshLink('./urdf/femur_sdf.stl', with_sdf=True)
-    femur_link.set_color([0.75, 0.75, 0.75, 0.5])
-    femur_link.translate((0.0, 0.015, 0.0))
-    robot_ik_model.ee_link.assoc(femur_link, relative_coords='local')
-
-    tibia_link = skrobot.model.MeshLink('./urdf/tibia_sdf.stl', with_sdf=True)
-    tibia_link.set_color([0.75, 0.75, 0.75, 0.5])
-    tibia_link.translate((0.0, 0.0, 0.016))
-    robot_fk_model.tibia.assoc(tibia_link, relative_coords='local')
-
-    attachment_tibia_side = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-    attachment_tibia_side.translate((0, 0.035, 0.015))
-    robot_fk_model.tibia.assoc(attachment_tibia_side, relative_coords='local')
-
-    attachment_tibia_forward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-    attachment_tibia_forward.translate((0.01, 0.02, -0.01))
-    robot_fk_model.tibia.assoc(attachment_tibia_forward, relative_coords='local')
-
-    attachment_tibia_backward = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.5))
-    attachment_tibia_backward.translate((-0.01, 0.02, -0.01))
-    robot_fk_model.tibia.assoc(attachment_tibia_backward, relative_coords='local')
-
-    attachment_tibia_list = [attachment_tibia_side, attachment_tibia_forward, attachment_tibia_backward]
-
-    attachment_femur_list = []
-    circle_points = 6
-    for i in range(circle_points):
-        radius = 0.015
-        angle_offset = np.pi / 2
-        angle = -i * 2 * np.pi / circle_points + angle_offset
-        attachment_femur = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-        attachment_femur.translate((radius * np.cos(angle), 0.035, radius * np.sin(angle)))
-        robot_ik_model.ee_link.assoc(attachment_femur, relative_coords='local')
-        attachment_femur_list.append(attachment_femur)
-
-    attachment_femur_distant = skrobot.model.Sphere(radius=(0.005), color=(0, 1, 0, 0.0))
-    attachment_femur_distant.translate((0.0025, 0.035, 0.04))
-    robot_ik_model.ee_link.assoc(attachment_femur_distant, relative_coords='local')
-    attachment_femur_list.append(attachment_femur_distant)
-
-    ligament_via_femur = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
-    ligament_via_femur.translate((0.0, 0.05, 0.0))
-    robot_ik_model.ee_link.assoc(ligament_via_femur, relative_coords='local')
-
-    ligament_via_tibia = skrobot.model.Box(extents=(0.01, 0.01, 0.01), face_colors=(0.0, 0.75, 0.75, 0.5))
-    ligament_via_tibia.translate((0.0, 0.05, 0.0))
-    robot_fk_model.tibia.assoc(ligament_via_tibia, relative_coords='local')
-
-    def update_joints(alpha_val):
-        robot_fk_model.joint2.joint_angle(alpha_val - np.pi)
-        robot_ik_model.joint1.joint_angle(-beta_acute(alpha_val))
-        robot_ik_model.joint2.joint_angle(alpha_val - np.pi)
-        robot_fk_model.joint3.joint_angle(-np.pi * 0 / 4)
-
-    # 1. Pre-compile SDFs once outside the loop
-    union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
-    sdf_bundle = NumbaSDFBundle(
-        union_sdf,
-        box_corner_radius=0.002,
-        smooth_union_k=0.006,
-    )
-
-    # Initial pose setup
-    alphas = np.linspace(np.pi / 4.0, np.pi / 32.0, 100)
-    update_joints(alphas[0])
-    sdf_bundle.update_poses()
-
-    keypoints_init = np.array([
-        attachment_femur_list[5].worldpos(),
-        ligament_via_femur.worldpos(),
-        ligament_via_tibia.worldpos(),
-        attachment_tibia_list[2].worldpos(),
-    ])
-
-    segments = 40
-    keysegments = len(keypoints_init) - 1
-    tendon_points_init = divide_segment_with_waypoints(
-        keypoints_init, split_with_remainder_at_end(segments, keysegments)
-    )
-
-    all_points = tendon_points_init.reshape(-1)
-    x_current = all_points[3:-3].copy()
-    p_start_val = all_points[:3].copy()
-    p_end_val = all_points[-3:].copy()
-    m = len(x_current) // 3
-
-    # 2. Create Numba solver and warm-up JIT compilation
-    solver = create_numba_tendon_solver(
-        m=m,
-        sdf_bundle=sdf_bundle,
-        k_line=1.0,
-        k_contact=10.0,
-        l_tol=1e-8,
-        max_iter=200,
-    )
-    _ = solver(x0=x_current, p=np.concatenate([p_start_val, p_end_val]))
-
-    # 3. Initialize ViserViewer before sweep so we can animate live
-    viewer = ViserViewer()
-
-    @viewer._server.on_client_connect
-    def _(client) -> None:
-        client.camera.position = (0.25, 0.25, 0.20)
-        client.camera.look_at = (0.0, 0.0, 0.0)
-
-    viewer.add(robot_fk_model)
-    viewer.add(robot_ik_model)
-    viewer.add(femur_link)
-    viewer.add(tibia_link)
-    viewer.show()
-
-    # 4. Run 100-step sweep with warm-starting
-    solve_times_us = []
-    iters_list = []
-    trajectories = []
-
-    print(f"Starting 100-step sweep (alpha: {alphas[0]:.4f} -> {alphas[-1]:.4f} rad)...")
-
-    for step_idx, alpha_val in enumerate(alphas):
-        # Update robot joint angles
-        update_joints(alpha_val)
-
-        # Update SDF world poses (no B-spline recomputation)
-        sdf_bundle.update_poses()
-
-        # Update attachment endpoints in world frame
-        p_start = attachment_femur_list[5].worldpos()
-        p_end = attachment_tibia_list[2].worldpos()
-        p_param = np.concatenate([p_start, p_end])
-
-        # Solve using previous solution (x_current) as warm start
-        t0 = time.perf_counter()
-        sol = solver(x0=x_current, p=p_param)
-        dt_us = (time.perf_counter() - t0) * 1e6
-
-        x_current = sol['x']
-        solve_times_us.append(dt_us)
-        iters_list.append(sol['iter'])
-
-        tendon_pts = np.concatenate([p_start, x_current, p_end]).reshape(-1, 3)
-        trajectories.append(tendon_pts)
-
-        # Update visualization in Viser
-        viewer.redraw()
-        update_path_line_segments(
-            viewer,
-            tendon_pts,
-            name="/tendon_optimized",
-            color=(255, 40, 40),
-            line_width=5.0,
-        )
-        keypoints_step = np.array([
-            p_start,
-            ligament_via_femur.worldpos(),
-            ligament_via_tibia.worldpos(),
-            p_end,
-        ], dtype=np.float32)
-        viewer._server.scene.add_point_cloud(
-            name="/waypoints",
-            points=keypoints_step,
-            colors=(0, 220, 100),
-            point_size=0.004,
+            x0_c,
+            p_s,
+            p_e,
+            self.m,
+            self.k_line,
+            self.k_contact,
+            self.damping,
+            self.l_tol,
+            self.max_iter,
+            self.sdf_bundle.smooth_union_k,
+            self.sdf_bundle.types,
+            self.sdf_bundle.params,
+            self.sdf_bundle.t_vecs,
+            self.sdf_bundle.R_mats,
+            self.sdf_bundle.grid_indices,
+            self.sdf_bundle.grids_coeffs,
+            self.sdf_bundle.grids_origin,
+            self.sdf_bundle.grids_max_bound,
+            self.sdf_bundle.grids_shape,
+            self.sdf_bundle.grids_inv_pitch,
+            self.sdf_bundle.grids_inv_pitch2,
         )
 
-        # Optional small sleep so the animation is visually smooth in browser
-        time.sleep(0.015)
-
-    solve_times_us = np.array(solve_times_us)
-    iters_arr = np.array(iters_list)
-    print(
-        f"[SWEEP COMPLETE] 100 steps | "
-        f"Mean solve: {solve_times_us.mean():.1f} us | "
-        f"Max solve: {solve_times_us.max():.1f} us | "
-        f"Mean iters: {iters_arr.mean():.1f}"
-    )
-
-    viewer.wait_until_close()
-
-
-if __name__ == "__main__":
-    main()
+        full_points = np.vstack([p_s, x_opt.reshape(self.m, 3), p_e])
+        return {
+            "x": x_opt,
+            "points": full_points,
+            "curved": compute_tendon_length(full_points),
+            "straight": float(np.linalg.norm(p_e - p_s)),
+            "iter": int(it),
+            "f_norm": float(f_norm),
+        }
