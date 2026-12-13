@@ -143,40 +143,40 @@ def run_tendon_simulation(
 
 if __name__ == "__main__":
     # --- Example A: Knee Joint Model (100-step sweep with Numba or NumPy) ---
-    knee_model = KneeJointModel(urdf_dir="./urdf")
-    alphas = np.linspace(np.pi / 4.0, np.pi / 10.0, 10)
-    phis = np.linspace(np.pi / 4.0, -np.pi / 4.0, 10)
-    knee_states = [
-        {"alpha": float(a), "phi": float(p)}
-        for a in alphas
-        for p in phis
-    ]
+    # knee_model = KneeJointModel(urdf_dir="./urdf")
+    # alphas = np.linspace(np.pi / 4.0, np.pi / 10.0, 10)
+    # phis = np.linspace(np.pi / 4.0, -np.pi / 4.0, 10)
+    # knee_states = [
+    #     {"alpha": float(a), "phi": float(p)}
+    #     for a in alphas
+    #     for p in phis
+    # ]
 
-    run_tendon_simulation(
-        model=knee_model,
-        state_sequence=knee_states,
-        backend="numba",  # Switch between "numba" and "numpy"
-        box_corner_radius=0.002,
-        smooth_union_k=0.006,
-        camera_pos=(0.25, 0.25, 0.20),
-        waypoint_size=0.004, 
-        sleep_dt=0.0,
-        csv_path="tendon_length.csv",  # None if unnecessary
-    )
+    # run_tendon_simulation(
+    #     model=knee_model,
+    #     state_sequence=knee_states,
+    #     backend="numba",  # Switch between "numba" and "numpy"
+    #     box_corner_radius=0.002,
+    #     smooth_union_k=0.006,
+    #     camera_pos=(0.25, 0.25, 0.20),
+    #     waypoint_size=0.004, 
+    #     sleep_dt=0.0,
+    #     csv_path="tendon_length.csv",  # None if unnecessary
+    # )
 
     # --- Example B: Cylinder + Box UnionSDF Model (Animated rotation) ---
-    # prim_model = CylinderBoxObstacleModel()
-    # prim_states = [
-    #     {"cyl_angle_x": np.deg2rad(15 + 30 * np.sin(t)), "box_angle_z": np.deg2rad(25 - 20 * np.cos(t))}
-    #     for t in np.linspace(0, 2 * np.pi, 100)
-    # ]
-    # run_tendon_simulation(
-    #     model=prim_model,
-    #     state_sequence=prim_states,
-    #     backend="numba",
-    #     box_corner_radius=0.02,
-    #     smooth_union_k=0.06,
-    #     camera_pos=(2.0, 2.0, 1.5),
-    #     waypoint_size=0.04,
-    #     show_initial_curve=True,
-    # )
+    prim_model = CylinderBoxObstacleModel()
+    prim_states = [
+        {"cyl_angle_x": np.deg2rad(15 + 30 * np.sin(t)), "box_angle_z": np.deg2rad(25 - 20 * np.cos(t))}
+        for t in np.linspace(0, 2 * np.pi, 100)
+    ]
+    run_tendon_simulation(
+        model=prim_model,
+        state_sequence=prim_states,
+        backend="numba",
+        box_corner_radius=0.002,
+        smooth_union_k=0.006,
+        camera_pos=(2.0, 2.0, 1.5),
+        waypoint_size=0.04,
+        show_initial_curve=True,
+    )
