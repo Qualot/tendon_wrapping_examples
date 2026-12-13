@@ -658,6 +658,7 @@ class NumbaTendonSolver:
             "x": x_opt,
             "points": full_points,
             "curved": compute_tendon_length(full_points),
+            "straight": float(np.linalg.norm(p_e - p_s)),
             "iter": int(it),
             "f_norm": float(f_norm),
         }
