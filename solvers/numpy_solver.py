@@ -429,7 +429,7 @@ class NumpyTendonSolver:
         return {
             "x": X.flatten(),
             "points": full_points,
-            "length": compute_tendon_length(full_points),
+            "curved": compute_tendon_length(full_points),
             "iter": it,
             "f_norm": float(f_norm),
         }
