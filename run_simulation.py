@@ -1,8 +1,10 @@
+import csv
 import time
 from typing import Dict, List, Optional
 import numpy as np
 
 from models import CylinderBoxObstacleModel, KneeJointModel, TendonSceneModel
+from models.knee import beta_acute  # for csv plot
 from solvers import (
     create_tendon_solver,
     divide_segment_with_waypoints,
@@ -21,7 +23,8 @@ def run_tendon_simulation(
     camera_pos=(0.25, 0.25, 0.20),
     waypoint_size: float = 0.004,
     sleep_dt: float = 0.015,
-    show_initial_curve: bool = False,
+    show_initial_curve: bool = False, 
+    csv_path: Optional[str] = None,  
 ):
     """Run single-step or multi-step animated tendon wrapping simulation."""
     if len(state_sequence) == 0:
@@ -62,8 +65,12 @@ def run_tendon_simulation(
     solve_times_us = []
     iters_list = []
     tendon_lengths = []
+    csv_rows = []
 
-    print(f"[{backend.upper()}] Starting simulation ({len(state_sequence)} steps)...")
+    header = ["i", "alpha", "beta", "theta", "phi", "tendon_length"]
+    print(",".join(header))
+
+    # print(f"[{backend.upper()}] Starting simulation ({len(state_sequence)} steps)...")
 
     for step_idx, state_kwargs in enumerate(state_sequence):
         model.set_state(**state_kwargs)
@@ -86,6 +93,15 @@ def run_tendon_simulation(
         tendon_lengths.append(res["length"])
         solve_times_us.append(dt_us)
 
+        # CSV output
+        alpha = state_kwargs.get("alpha", np.pi / 4.0)
+        phi = state_kwargs.get("phi", 0.0)
+        beta = float(beta_acute(alpha))
+        theta = float(-alpha + beta)
+        row = [step_idx, alpha, beta, theta, phi, res["length"]]
+        csv_rows.append(row)
+        print(",".join(map(str, row)))
+
         animator.update(
             tendon_points=res["points"],
             waypoints=waypoints,
@@ -95,6 +111,12 @@ def run_tendon_simulation(
 
         if len(state_sequence) > 1 and sleep_dt > 0.0:
             time.sleep(sleep_dt)
+
+    if csv_path is not None:
+        with open(csv_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(header)
+            writer.writerows(csv_rows)
 
     solve_times_arr = np.array(solve_times_us)
     iters_arr = np.array(iters_list)
@@ -114,8 +136,8 @@ def run_tendon_simulation(
 if __name__ == "__main__":
     # --- Example A: Knee Joint Model (100-step sweep with Numba or NumPy) ---
     knee_model = KneeJointModel(urdf_dir="./urdf")
-    alphas = np.linspace(np.pi / 4.0, np.pi / 16.0, 20)
-    phis = np.linspace(np.pi / 4.0, -np.pi / 4.0, 20)
+    alphas = np.linspace(np.pi / 4.0, np.pi / 10.0, 10)
+    phis = np.linspace(np.pi / 4.0, -np.pi / 4.0, 10)
     knee_states = [
         {"alpha": float(a), "phi": float(p)}
         for a in alphas
@@ -129,7 +151,9 @@ if __name__ == "__main__":
         box_corner_radius=0.002,
         smooth_union_k=0.006,
         camera_pos=(0.25, 0.25, 0.20),
-        waypoint_size=0.004,
+        waypoint_size=0.004, 
+        sleep_dt=0.0,
+        csv_path="tendon_length.csv",  # None if unnecessary
     )
 
     # --- Example B: Cylinder + Box UnionSDF Model (Animated rotation) ---
