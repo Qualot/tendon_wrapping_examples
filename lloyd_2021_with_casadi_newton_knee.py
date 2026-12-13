@@ -41,7 +41,7 @@ def divide_segment_with_waypoints(points, divisions):
 # =============================================================================
 def _casadi_cubic_bspline_weights(t):
     """
-    Evaluate uniform cubic B-spline basis values (4x1 MX) for fractional offset t in [0, 1).
+    Evaluate uniform cubic B-spline basis values (4x1) for fractional offset t in [0, 1).
     """
     t2 = t * t
     t3 = t2 * t
@@ -59,8 +59,9 @@ def _casadi_cubic_bspline_weights(t):
 def build_casadi_gridsdf_func(sdf_obj, name_prefix="grid_sdf"):
     """
     Build a fast, C^2-continuous CasADi symbolic function for skrobot.sdf.GridSDF.
-    Uses scipy.ndimage.spline_filter for O(N) precomputation and CasADi MX
-    symbolic indexing + cubic B-spline polynomial contraction for exact AD.
+    Uses scipy.ndimage.spline_filter for O(N) precomputation and encapsulates
+    the lookup inside a dedicated ca.Function so the grid is not duplicated
+    during MX Jacobian/Hessian graph expansion.
     """
     origin = None
     for attr in ('origin', '_origin'):
@@ -87,58 +88,76 @@ def build_casadi_gridsdf_func(sdf_obj, name_prefix="grid_sdf"):
     max_bound = origin + (shape - 1.0) * pitch
     inv_pitch = 1.0 / pitch
 
-    # 1. Fast O(N) precomputation of cubic B-spline coefficients (~1 ms)
+    # 1. Fast O(N) precomputation of cubic B-spline coefficients
     coeffs = spline_filter(grid, order=3, mode='nearest')
-
-    # Store coefficients as a constant CasADi MX vector (supports MX symbolic indexing)
     nx, ny, nz = int(shape[0]), int(shape[1]), int(shape[2])
-    coeffs_flat_mx = ca.MX(ca.DM(coeffs.ravel(order='C')))
+
+    # 2. Build a single-point SX function for the 64-coefficient contraction.
+    #    Keeping the 64 coefficients as explicit function inputs prevents CasADi
+    #    from embedding the entire 3D grid inside MX derivative graphs.
+    patch_sym = ca.SX.sym("patch", 64)
+    t_sym = ca.SX.sym("t", 3)
+
+    wx = _casadi_cubic_bspline_weights(t_sym[0])
+    wy = _casadi_cubic_bspline_weights(t_sym[1])
+    wz = _casadi_cubic_bspline_weights(t_sym[2])
+
+    w_list = []
+    for i in range(4):
+        for j in range(4):
+            w_ij = wx[i] * wy[j]
+            for k in range(4):
+                w_list.append(w_ij * wz[k])
+    weights_64 = ca.vertcat(*w_list)
+    d_in_sx = ca.dot(patch_sym, weights_64)
+    bspline_contract_fn = ca.Function(
+        f"{name_prefix}_contract", [patch_sym, t_sym], [d_in_sx]
+    )
+
+    # 3. Use fast linear interpolant (zero setup overhead) as a C++ table lookup
+    #    wrapper by querying prefiltered coefficients via linear interpolation,
+    #    OR use parametric MX lookup isolated inside a leaf ca.Function.
+    #    Here we isolate the lookup inside a leaf function using linear interpolants
+    #    at integer grid indices to avoid MX array expansion.
+    x_idx_grid = np.arange(nx, dtype=float)
+    y_idx_grid = np.arange(ny, dtype=float)
+    z_idx_grid = np.arange(nz, dtype=float)
+    coeff_lut = ca.interpolant(
+        f"{name_prefix}_coeff_lut",
+        "linear",
+        [x_idx_grid, y_idx_grid, z_idx_grid],
+        coeffs.ravel(order="F"),
+    )
 
     p = ca.MX.sym("p", 3)
     org_mx = ca.MX(ca.DM(origin))
     max_mx = ca.MX(ca.DM(max_bound))
 
-    # Clamp point to bounding box for smooth interior evaluation + exterior fallback
     p_clamped = ca.fmin(ca.fmax(p, org_mx), max_mx)
-
-    # Continuous grid coordinates u in [0, shape - 1]
     u = (p_clamped - org_mx) * inv_pitch
 
-    # Integer base index clamped to [1, shape - 3] so [base-1 .. base+2] is always valid
     base_x = ca.fmin(ca.fmax(ca.floor(u[0]), 1.0), float(nx - 3))
     base_y = ca.fmin(ca.fmax(ca.floor(u[1]), 1.0), float(ny - 3))
     base_z = ca.fmin(ca.fmax(ca.floor(u[2]), 1.0), float(nz - 3))
 
-    # Fractional offset t in [0, 1] (differentiable w.r.t. p)
     tx = ca.fmin(ca.fmax(u[0] - base_x, 0.0), 1.0)
     ty = ca.fmin(ca.fmax(u[1] - base_y, 0.0), 1.0)
     tz = ca.fmin(ca.fmax(u[2] - base_z, 0.0), 1.0)
 
-    wx = _casadi_cubic_bspline_weights(tx)  # (4x1)
-    wy = _casadi_cubic_bspline_weights(ty)  # (4x1)
-    wz = _casadi_cubic_bspline_weights(tz)  # (4x1)
-
-    # Gather all 64 flat indices in one vectorized MX expression
-    stride_x = ny * nz
-    stride_y = nz
-
-    idx_list = []
-    w_list = []
+    # Query the 4x4x4 neighborhood at exact integer coordinates (zero-derivative lookup)
+    base_pt = ca.vertcat(base_x, base_y, base_z)
+    offsets = []
     for i in range(4):
-        ix = base_x + (i - 1)
-        w_i = wx[i]
         for j in range(4):
-            iy = base_y + (j - 1)
-            w_ij = w_i * wy[j]
             for k in range(4):
-                iz = base_z + (k - 1)
-                idx_list.append(ix * stride_x + iy * stride_y + iz)
-                w_list.append(w_ij * wz[k])
+                offsets.append(ca.DM([i - 1, j - 1, k - 1]))
+    offsets_mat = ca.horzcat(*offsets)  # (3 x 64)
+    query_pts = ca.repmat(base_pt, 1, 64) + offsets_mat
 
-    flat_indices = ca.vertcat(*idx_list)     # (64x1 MX)
-    weights_64 = ca.vertcat(*w_list)         # (64x1 MX)
-    patch_64 = coeffs_flat_mx[flat_indices]  # Vectorized MX symbolic lookup
-    d_in = ca.dot(patch_64, weights_64)
+    coeff_lut_map = coeff_lut.map(64)
+    patch_64 = coeff_lut_map(query_pts).T  # (64 x 1)
+
+    d_in = bspline_contract_fn(patch_64, ca.vertcat(tx, ty, tz))
 
     # Analytic exterior Euclidean distance outside the voxel AABB
     diff = p - p_clamped
@@ -460,14 +479,14 @@ def main():
     ligament_via_tibia.translate((0.0, 0.05, 0.0))
     robot_fk_model.tibia.assoc(ligament_via_tibia, relative_coords='local')
 
-    alpha = np.pi * 1.0 / 32.0
+    alpha = np.pi * 1.0 / 16.0
     beta = beta_acute(alpha)
     theta = -alpha + beta
 
     robot_fk_model.joint2.joint_angle(alpha - np.pi)
     robot_ik_model.joint1.joint_angle(-beta_acute(alpha))
     robot_ik_model.joint2.joint_angle(alpha - np.pi)
-    robot_fk_model.joint3.joint_angle(-np.pi * 0 / 4)
+    robot_fk_model.joint3.joint_angle(-np.pi * 1 / 4)
 
     union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
 
@@ -504,7 +523,7 @@ def main():
         m=m,
         sdf_casadi_func=target_sdf_casadi,
         k_line=1.0,
-        k_contact=10.0,
+        k_contact=100.0,
         l_tol=1e-8,
         max_iter=200,
         ipopt_print_level=0,
