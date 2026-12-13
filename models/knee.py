@@ -105,11 +105,11 @@ class KneeJointModel(TendonSceneModel):
             ]
         }
 
-    def set_state(self, alpha: float = np.pi / 4.0, **kwargs) -> None:
+    def set_state(self, alpha: float = np.pi / 4.0, phi = 0.0, **kwargs) -> None:
         self.robot_fk.joint2.joint_angle(alpha - np.pi)
         self.robot_ik.joint1.joint_angle(-beta_acute(alpha))
         self.robot_ik.joint2.joint_angle(alpha - np.pi)
-        self.robot_fk.joint3.joint_angle(0.0)
+        self.robot_fk.joint3.joint_angle(phi)
 
     def get_sdf(self) -> UnionSDF:
         return self._union_sdf

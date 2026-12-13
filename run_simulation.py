@@ -72,19 +72,24 @@ def run_tendon_simulation(
         waypoints = np.array([c.worldpos() for c in model.get_tendon_waypoints()])
         p_start, p_end = waypoints[0], waypoints[-1]
 
+        # waypoints initialization from current attachment / via points
+        tendon_pts_step_init = divide_segment_with_waypoints(
+            waypoints, split_with_remainder_at_end(segments, len(waypoints) - 1)
+        )
+        x0_step = tendon_pts_step_init[1:-1].reshape(-1)
+
         t0 = time.perf_counter()
-        res = solver.solve(x0=x_current, p_start=p_start, p_end=p_end)
+        res = solver.solve(x0=x0_step, p_start=p_start, p_end=p_end)
         dt_us = (time.perf_counter() - t0) * 1e6
 
-        x_current = res["x"]
-        solve_times_us.append(dt_us)
         iters_list.append(res["iter"])
         tendon_lengths.append(res["length"])
+        solve_times_us.append(dt_us)
 
         animator.update(
             tendon_points=res["points"],
             waypoints=waypoints,
-            init_points=tendon_pts_init if (show_initial_curve and step_idx == 0) else None,
+            init_points=tendon_pts_step_init if show_initial_curve else None,
             waypoint_size=waypoint_size,
         )
 
@@ -109,8 +114,13 @@ def run_tendon_simulation(
 if __name__ == "__main__":
     # --- Example A: Knee Joint Model (100-step sweep with Numba or NumPy) ---
     knee_model = KneeJointModel(urdf_dir="./urdf")
-    alphas = np.linspace(np.pi / 4.0, np.pi / 32.0, 100)
-    knee_states = [{"alpha": float(a)} for a in alphas]
+    alphas = np.linspace(np.pi / 4.0, np.pi / 32.0, 20)
+    phis = np.linspace(np.pi / 4.0, -np.pi / 4.0, 20)
+    knee_states = [
+        {"alpha": float(a), "phi": float(p)}
+        for a in alphas
+        for p in phis
+    ]
 
     run_tendon_simulation(
         model=knee_model,
