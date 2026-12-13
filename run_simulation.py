@@ -43,7 +43,7 @@ def run_tendon_simulation(
         sdf_obj=model.get_sdf(),
         m=m,
         k_line=1.0,
-        k_contact=10.0,
+        k_contact=1.0,
         l_tol=1e-8,
         max_iter=200,
         box_corner_radius=box_corner_radius,
