@@ -691,7 +691,6 @@ def main():
 
 
     # Combine transformed SDFs into a pure NumPy analytic evaluator
-    # union_sdf = UnionSDF([obs_cyl.sdf, obs_mesh.sdf])
     union_sdf = UnionSDF([femur_link._sdf, tibia_link._sdf])
 
     # Convert GridSDF (or UnionSDF including GridSDF) into a C^2 NumPy evaluator
